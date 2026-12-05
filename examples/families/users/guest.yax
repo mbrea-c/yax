@@ -1,0 +1,3 @@
+pub module pkg::users::Guest {
+  programs.git.enable: true,
+}

@@ -22,6 +22,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Type {
+    Module,
     ModuleValue {
         owner: String,
         source: std::path::PathBuf,
@@ -141,6 +142,7 @@ impl Type {
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Module => f.write_str("Module"),
             Self::ModuleValue { name, .. } => f.write_str(name.as_deref().unwrap_or("module")),
             Self::Contract(_, shape) => write!(f, "{shape}"),
             Self::Named(n) => f.write_str(&n.name),
@@ -442,7 +444,21 @@ pub enum Form {
 }
 
 #[derive(Clone, Debug)]
+pub struct Family {
+    pub name: AttributeKey,
+    pub parent: Option<AttributeKey>,
+    pub parameter: AttributeKey,
+    pub ty: Annotation,
+    pub source: Expr,
+    pub destination: Vec<AttributeKey>,
+    pub entrypoint: Option<Expr>,
+    pub evaluator: Option<Expr>,
+}
+
+#[derive(Clone, Debug)]
 pub struct ConfigModule {
+    pub families: Vec<Family>,
+    pub contributions: Vec<(AttributeKey, Expr)>,
     pub pattern: Pattern,
     pub contract: Option<Annotation>,
     pub imports: Vec<Expr>,
@@ -453,8 +469,33 @@ pub struct ConfigModule {
 
 impl ConfigModule {
     pub fn expressions(&self) -> impl Iterator<Item = &Expr> {
+        self.scoped_expressions().map(|(expr, _)| expr)
+    }
+
+    pub fn scoped_expressions(&self) -> impl Iterator<Item = (&Expr, Vec<&AttributeKey>)> {
+        let families = self.families.iter().flat_map(|f| {
+            let mut inherited = Vec::new();
+            let mut parent = f.parent.as_ref();
+            while let Some(outer) =
+                parent.and_then(|key| self.families.iter().find(|p| p.name.name == key.name))
+            {
+                if inherited.len() == self.families.len() {
+                    break;
+                }
+                inherited.push(&outer.parameter);
+                parent = outer.parent.as_ref();
+            }
+            let source = (&f.source, inherited.clone());
+            let evaluator = f.evaluator.as_ref().map(|expr| (expr, inherited.clone()));
+            let entrypoint = f.entrypoint.as_ref().map(|expr| {
+                inherited.push(&f.parameter);
+                (expr, inherited)
+            });
+            std::iter::once(source).chain(evaluator).chain(entrypoint)
+        });
         self.imports
             .iter()
+            .chain(self.contributions.iter().map(|(_, body)| body))
             .chain(self.options.iter())
             .chain(std::iter::once(&self.config))
             .chain(
@@ -463,5 +504,7 @@ impl ConfigModule {
                     .iter()
                     .filter_map(|(_, default)| default.as_ref()),
             )
+            .map(|expr| (expr, Vec::new()))
+            .chain(families)
     }
 }

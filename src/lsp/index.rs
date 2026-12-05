@@ -142,8 +142,11 @@ impl<'a> Index<'a> {
                 if let Some(a) = &m.pattern.alias {
                     self.param(a, &e.span);
                 }
-                for x in m.expressions() {
-                    self.visit(x);
+                for (expr, params) in m.scoped_expressions() {
+                    for param in params {
+                        self.param(param, &expr.span);
+                    }
+                    self.visit(expr);
                 }
             }
             Native(..) | ModuleRef(_) => {}

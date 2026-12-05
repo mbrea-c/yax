@@ -318,6 +318,7 @@ fn resolve_scoped(
                 })
                 .collect::<Result<_>>()?,
         }),
+        TypeForm::Name(n) if n == "Module" => Type::Module,
         TypeForm::Name(n) => {
             if let Some(t) = scope.get(n) {
                 return Ok(t.clone());
@@ -465,6 +466,7 @@ fn compare_inner(
     }
     let fits = |e: &Type, a: &Type| compare_inner(e, a, check_receivers, strict, seen);
     match (expected, actual) {
+        (Type::Module, Type::ModuleValue { .. }) => true,
         (Type::Object(id, a), Type::Object(other, b)) => id == other && a == b,
         (Type::Named(n), Type::Named(m)) => n.id == m.id,
         (Type::Object(..) | Type::Named(_), _) => false,
@@ -628,7 +630,7 @@ fn interpolation_type(ty: &Type, seen: &[&Type]) -> bool {
     }
 }
 
-fn selected_field(base: &Type, name: Option<&str>, span: &Span) -> Result<Type> {
+pub(crate) fn selected_field(base: &Type, name: Option<&str>, span: &Span) -> Result<Type> {
     let data = match base {
         Type::Named(n) => &n.data,
         other => other,
@@ -759,10 +761,11 @@ fn addition(left: Value, right: Value, span: &Span, label: &str) -> Result<(Type
 fn join(a: &Type, b: &Type, span: &Span) -> Result<Type> {
     if a == b {
         Ok(a.clone())
-    } else if *a == Type::Dyn
-        || *b == Type::Dyn
-        || matches!((a, b), (Type::ModuleValue { .. }, Type::ModuleValue { .. }))
+    } else if matches!(a, Type::Module | Type::ModuleValue { .. })
+        && matches!(b, Type::Module | Type::ModuleValue { .. })
     {
+        Ok(Type::Module)
+    } else if *a == Type::Dyn || *b == Type::Dyn {
         Ok(Type::Dyn)
     } else if matches!(a, Type::Applied(..) | Type::OpenRecord(_)) && accepts(a, b) {
         Ok(a.clone())
@@ -846,7 +849,7 @@ fn guard_in(
         Type::Float => ("isFloat", "v".into()),
         Type::Bool => ("isBool", "v".into()),
         Type::String => ("isString", "v".into()),
-        Type::ModuleValue { .. } => ("isFunction", "v".into()),
+        Type::Module | Type::ModuleValue { .. } => ("isFunction", "v".into()),
         Type::Path => ("isPath", "v".into()),
         Type::Attrs(item) => (
             "isAttrs",
@@ -989,8 +992,14 @@ fn free_variables<'a>(expr: &'a Expr, names: &mut BTreeSet<(&'a str, Access<'a>)
     match &expr.form {
         Module(m) => {
             let mut inner = BTreeSet::new();
-            for x in m.expressions() {
-                free_variables(x, &mut inner);
+            for (expr, params) in m.scoped_expressions() {
+                let mut reads = BTreeSet::new();
+                free_variables(expr, &mut reads);
+                inner.extend(
+                    reads
+                        .into_iter()
+                        .filter(|(name, _)| !params.iter().any(|p| p.name == *name)),
+                );
             }
             inner.retain(|(name, _)| {
                 !m.pattern.fields.iter().any(|(p, _)| p.key.name == *name)
@@ -1357,6 +1366,7 @@ pub struct SourceFile<'a> {
     pub path: &'a Path,
 }
 pub struct Compiled {
+    pub(crate) selection: config::selection::Selection,
     pub facts: BTreeMap<usize, config::Facts>,
     pub roots: BTreeSet<config::Node>,
     pub value: Value,
@@ -1504,7 +1514,9 @@ impl<'a> Checker<'a> {
         let mut value = c.expr(&file.body, &Types::new())?;
         c.evaluation_roots(&value.ty);
         value.nix = c.with_defaults(value.nix, &c.referenced_defaults);
+        let selection = c.selection(&file.body);
         Ok(Compiled {
+            selection,
             value,
             facts: c.facts,
             roots: c.module_roots,
@@ -1839,7 +1851,7 @@ impl<'a> Checker<'a> {
                     env,
                 )?
             }
-            Call(f, x) => self.call(f, x, env, &e.span)?,
+            Call(f, x) => self.evaluator_call(f, x, env, &e.span)?,
             ComputedSelect(base, key) => {
                 let base = self.expr(base, env)?;
                 let value = self.expr(key, env)?;
@@ -1923,7 +1935,7 @@ impl<'a> Checker<'a> {
             }
         };
         let value = self.adapt(Value::new(ty, nix), expected, &e.span)?;
-        if !self.config_reads.is_empty() {
+        if !self.config_reads.is_empty() || matches!(value.ty, Type::ModuleValue { .. }) {
             self.module_types
                 .insert((e.span.start, e.span.end), value.ty.clone());
         }

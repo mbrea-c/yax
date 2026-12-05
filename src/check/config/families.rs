@@ -1,0 +1,587 @@
+use super::*;
+
+// Only expressions whose meaning is independent of inventory values may be used
+// to inspect a foreign evaluator's option declarations.
+pub(crate) fn schema_expression(expr: &Expr, file: &Path) -> Option<String> {
+    fn render(expr: &Expr, file: &Path, locals: &BTreeSet<String>) -> Option<String> {
+        let sub = |e| render(e, file, locals);
+        match &expr.form {
+            Form::String(s) => Some(quote(s)),
+            Form::Bool(b) => Some(b.to_string()),
+            Form::Int(n) => Some(n.to_string()),
+            Form::Var(n) if locals.contains(n) => Some(format!("schema_{n}")),
+            Form::Var(n) if n == "inputs" || n == "lib" => Some(n.clone()),
+            Form::Select(base, key) => Some(format!("({}).{}", sub(base)?, quote(&key.name))),
+            Form::Call(f, x) => Some(format!("(({}) ({}))", sub(f)?, sub(x)?)),
+            Form::Lambda(LambdaParam::Name(p), body) => {
+                let mut scope = locals.clone();
+                scope.insert(p.key.name.clone());
+                Some(format!(
+                    "(schema_{}: {})",
+                    p.key.name,
+                    render(body, file, &scope)?
+                ))
+            }
+            Form::Record(r) if r.constructor.is_none() && r.methods.is_empty() => {
+                let fields = r
+                    .fields
+                    .iter()
+                    .map(|(p, v)| {
+                        Some(format!(
+                            "{} = {};",
+                            p.iter()
+                                .map(|k| quote(&k.name))
+                                .collect::<Vec<_>>()
+                                .join("."),
+                            sub(v)?
+                        ))
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                Some(format!("{{ {} }}", fields.join(" ")))
+            }
+            Form::List(xs) => Some(format!(
+                "[ {} ]",
+                xs.iter()
+                    .map(|x| Some(format!("({})", sub(x)?)))
+                    .collect::<Option<Vec<_>>>()?
+                    .join(" ")
+            )),
+            Form::Path(p) | Form::Import(p) => {
+                let path = crate::project::absolute(&file.parent()?.join(p));
+                let path = format!("(builtins.toPath {})", quote(path.to_str()?));
+                Some(if matches!(expr.form, Form::Import(_)) {
+                    format!("(import {path})")
+                } else {
+                    path
+                })
+            }
+            _ => None,
+        }
+    }
+    render(expr, file, &BTreeSet::new())
+}
+
+// Keep closed settings such as nixpkgs.hostPlatform available to the foreign
+// schema evaluator. Only descend through literal records: stripping mkIf or
+// priority wrappers here would change the declarations observed by Nix.
+pub(super) fn schema_config(
+    expr: &Expr,
+    file: &Path,
+    path: &mut OptionPath,
+    out: &mut Vec<(OptionPath, String)>,
+) {
+    if let Form::Record(r) = &expr.form
+        && r.constructor.is_none()
+        && r.methods.is_empty()
+    {
+        for (keys, value) in &r.fields {
+            let len = path.len();
+            path.extend(keys.iter().map(|k| k.name.clone()));
+            schema_config(value, file, path, out);
+            path.truncate(len);
+        }
+    } else if !path.is_empty()
+        && let Some(nix) = schema_expression(expr, file)
+    {
+        out.push((path.clone(), nix));
+    }
+}
+
+impl Checker<'_> {
+    pub(in crate::check) fn evaluator_call(
+        &mut self,
+        fun: &Expr,
+        arg: &Expr,
+        env: &Types,
+        span: &Span,
+    ) -> Result<(Type, String)> {
+        let Form::Select(_, method) = &fun.form else {
+            return self.call(fun, arg, env, span);
+        };
+        if !matches!(method.name.as_str(), "nixosSystem" | "evalModules") {
+            return self.call(fun, arg, env, span);
+        }
+        let Some(eval) = schema_expression(fun, self.path) else {
+            return self.call(fun, arg, env, span);
+        };
+        let Form::Record(record) = &arg.form else {
+            return self.call(fun, arg, env, span);
+        };
+        let Some((_, list)) = record
+            .fields
+            .iter()
+            .find(|(p, _)| p.len() == 1 && p[0].name == "modules")
+        else {
+            return self.call(fun, arg, env, span);
+        };
+        let Form::List(items) = &list.form else {
+            return self.call(fun, arg, env, span);
+        };
+        self.config_reads.push(Default::default());
+        let value = self.call(fun, arg, env, span)?;
+        self.config_reads.pop();
+        let mut facts = Facts::default();
+        for item in items {
+            let ty = self
+                .module_types
+                .get(&(item.span.start, item.span.end))
+                .cloned()
+                .unwrap_or(Type::Dyn);
+            let node = self.module_node(&ty);
+            if node.is_none() {
+                facts
+                    .foreign
+                    .push((item.span.clone(), schema_expression(item, self.path)));
+            }
+            facts.imports.push((node, item.span.clone()));
+        }
+        if facts.imports.iter().any(|(n, _)| n.is_some()) {
+            let mut fields = String::new();
+            for (path, value) in &record.fields {
+                if path[0].name == "modules" {
+                    continue;
+                }
+                let expr=schema_expression(value,self.path).ok_or_else(||Error::at(value.span.clone(),
+                    "cannot certify evaluator arguments that depend on runtime values; use a family for parameterized modules"))?;
+                let key = path
+                    .iter()
+                    .map(|k| quote(&k.name))
+                    .collect::<Vec<_>>()
+                    .join(".");
+                fields.push_str(&format!("{key} = {expr}; "));
+            }
+            facts.evaluator = Some(format!("(args: ({eval}) (args // {{ {fields} }}))"));
+            facts.composes = true;
+            self.facts.insert(span.start, facts);
+            self.module_roots.insert((self.path.to_owned(), span.start));
+        }
+        Ok(value)
+    }
+
+    pub(super) fn value_option(
+        &mut self,
+        expr: &Expr,
+        lib: &str,
+    ) -> Result<Option<(Type, String)>> {
+        let Form::Call(fun, arg) = &expr.form else {
+            return Ok(None);
+        };
+        let Form::Method(base, method, MethodAccess::Unbound) = &fun.form else {
+            return Ok(None);
+        };
+        let Form::Record(record) = &arg.form else {
+            return Ok(None);
+        };
+        if !matches!(&base.form, Form::Var(n) if n == "Opt")
+            || method.name != "new"
+            || !record
+                .constructor
+                .as_ref()
+                .is_some_and(|n| n.name == "Value")
+        {
+            return Ok(None);
+        }
+        let [arg] = record.arguments.as_slice() else {
+            return Err(Error::at(
+                expr.span.clone(),
+                "Value requires one option type",
+            ));
+        };
+        if !record.fields.is_empty() || !record.methods.is_empty() {
+            return Err(Error::at(
+                expr.span.clone(),
+                "unexpected fields in Value option",
+            ));
+        }
+        let ty = self.annotation(if let TypeForm::Value(a) = &arg.form {
+            a
+        } else {
+            arg
+        })?;
+        let nix_type = option_type(&ty, lib).ok_or_else(|| {
+            Error::at(
+                arg.span.clone(),
+                format!("unsupported Nix option type {ty}"),
+            )
+        })?;
+        Ok(Some((
+            ty,
+            format!("({lib}.mkOption {{ type = {nix_type}; }})"),
+        )))
+    }
+
+    pub(super) fn compile_families(
+        &mut self,
+        module: &ConfigModule,
+        env: &Types,
+        facts: &mut Facts,
+        whole: &str,
+        options: String,
+        config: String,
+    ) -> Result<(String, String, String)> {
+        let mut defs = BTreeMap::new();
+        for f in &module.families {
+            if defs.insert(f.name.name.clone(), f).is_some() {
+                return Err(Error::at(
+                    f.name.span.clone(),
+                    "duplicate family declaration",
+                ));
+            }
+        }
+        let mut options = vec![options];
+        let mut configs = vec![config];
+        let mut contributions: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (name, body) in &module.contributions {
+            let value = self.expr(body, env)?;
+            let node = self
+                .module_node(&value.ty)
+                .expect("contribution is a module expression");
+            let mut free = BTreeSet::new();
+            free_variables(body, &mut free);
+            facts.contribution_captures.insert(
+                node.clone(),
+                free.into_iter()
+                    .map(|(name, _)| name)
+                    .filter(|name| {
+                        facts.requested.contains(*name)
+                            || module
+                                .pattern
+                                .alias
+                                .as_ref()
+                                .is_some_and(|a| a.name == *name)
+                    })
+                    .map(str::to_owned)
+                    .collect(),
+            );
+            facts.contributions.push((name.clone(), node));
+            contributions
+                .entry(name.name.clone())
+                .or_default()
+                .push(format!("(let member = {}; in if definition ? key then {{ key = definition.key + {}; imports = [ member ]; }} else member)", value.nix, quote(&format!(":contribution:{}", name.span.start))));
+        }
+        let mut slots = String::new();
+        for (name, values) in contributions {
+            slots.push_str(&format!("{} = [ {} ]; ", quote(&name), values.join(" ")));
+            configs.push(format!(
+                "(if builtins.elem {name} ({whole}.\"yax/families\" or []) then {{}} else {{ __yaxFamilies.{name} = yaxSlots.{name}; }})",
+                name = quote(&name)
+            ));
+        }
+        // Only descend into inventories that can contribute to an ancestor.
+        let mut selecting = BTreeSet::new();
+        for f in defs.values().filter(|f| f.entrypoint.is_some()) {
+            let mut current = Some(*f);
+            while let Some(f) = current {
+                if !selecting.insert(&f.name.name) {
+                    break;
+                }
+                current = f.parent.as_ref().and_then(|p| defs.get(&p.name).copied());
+            }
+        }
+        let mut functions = String::new();
+        let mut upwards = String::new();
+        for f in defs.values() {
+            let mut chain = vec![*f];
+            while let Some(parent) = &chain.last().unwrap().parent {
+                let p = defs
+                    .get(&parent.name)
+                    .ok_or_else(|| Error::at(parent.span.clone(), "unknown enclosing family"))?;
+                if chain.iter().any(|f| f.name.name == p.name.name) {
+                    return Err(Error::at(parent.span.clone(), "cyclic family nesting"));
+                }
+                chain.push(p);
+            }
+            let mut local = env.clone();
+            let mut args = Types::new();
+            let mut binds = String::new();
+            for item in chain.iter().rev() {
+                let n = &item.parameter;
+                let ty = self.annotation(&item.ty)?;
+                if matches!(
+                    n.name.as_str(),
+                    "config" | "lib" | "options" | "specialArgs" | "_class" | "_prefix" | "name"
+                ) || args.insert(n.name.clone(), ty.clone()).is_some()
+                {
+                    return Err(Error::at(
+                        n.span.clone(),
+                        "family parameter shadows a module argument or an inherited parameter",
+                    ));
+                }
+                if item.name.name != f.name.name {
+                    local.insert(n.name.clone(), ty);
+                    binds.push_str(&format!("yax_{} = inherited.{}; ", n.name, quote(&n.name)));
+                }
+            }
+            let source = self.expr(&f.source, &local)?;
+            let item_ty = &args[&f.parameter.name];
+            let expected = Type::Attrs(Box::new(item_ty.clone()));
+            if source.ty != Type::Dyn && !satisfies(&expected, &source.ty) {
+                return Err(Error::at(
+                    f.source.span.clone(),
+                    format!(
+                        "family {} inventory expects {expected}, found {}",
+                        f.name.name, source.ty
+                    ),
+                ));
+            }
+            if source.ty == Type::Dyn
+                && self
+                    .specialization
+                    .is_some_and(|s| s.contains_key(self.module_stack.last().unwrap()))
+            {
+                return Err(Error::at(
+                    f.source.span.clone(),
+                    format!(
+                        "family {} inventory needs a typed attribute set",
+                        f.name.name
+                    ),
+                ));
+            }
+            let path: Vec<_> = f.destination.iter().map(|k| k.name.clone()).collect();
+            let dest = path.iter().map(|k| quote(k)).collect::<Vec<_>>().join(".");
+            let name = quote(&f.name.name);
+            let evaluator = f
+                .evaluator
+                .as_ref()
+                .map(|e| {
+                    schema_expression(e, self.path).ok_or_else(|| {
+                        Error::at(
+                            e.span.clone(),
+                            "family evaluator needs a statically identifiable binding",
+                        )
+                    })
+                })
+                .transpose()?;
+            let eval = f
+                .evaluator
+                .as_ref()
+                .map(|e| self.expr(e, &local))
+                .transpose()?;
+            let mut symbols: BTreeMap<_, _> = args
+                .keys()
+                .filter(|n| *n != &f.parameter.name)
+                .map(|n| (n.clone(), Selection::Variable(n.clone())))
+                .collect();
+            if facts.requested.contains("config") {
+                symbols.insert("config".into(), Selection::Variable("config".into()));
+            }
+            let source_selection = self.selection(&f.source).in_scope(&symbols);
+            let mut selected = String::new();
+            let mut ancestors = String::new();
+            let mut entrypoint = None;
+            if let Some(expr) = &f.entrypoint {
+                local.insert(f.parameter.name.clone(), item_ty.clone());
+                let v = self.expr(expr, &local)?;
+                if !accepts(&Type::Module, &v.ty) {
+                    return Err(Error::at(
+                        expr.span.clone(),
+                        format!("family entrypoint expects Module, found {}", v.ty),
+                    ));
+                }
+                symbols.insert(
+                    f.parameter.name.clone(),
+                    Selection::Variable(f.parameter.name.clone()),
+                );
+                entrypoint = Some((self.selection(expr).in_scope(&symbols), expr.span.clone()));
+                let scope = chain
+                    .iter()
+                    .map(|f| quote(&f.name.name))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                selected = format!("[ (project [ {scope} ] {name} true ({})) ]", v.nix);
+                ancestors = format!("[ (project [ {scope} ] target false ({})) ]", v.nix);
+            }
+            let child_names = defs
+                .values()
+                .filter(|child| child.parent.as_ref().is_some_and(|p| p.name == f.name.name))
+                .filter(|child| selecting.contains(&child.name.name))
+                .map(|child| quote(&child.name.name))
+                .collect::<Vec<_>>();
+            let from_children = |target: &str| {
+                child_names
+                    .iter()
+                    .map(|c| format!(" ++ (up.{c} params {target})"))
+                    .collect::<String>()
+            };
+            let extra_imports = if selecting.contains(&f.name.name) {
+                format!(
+                    " ++ {}{}",
+                    if selected.is_empty() { "[]" } else { &selected },
+                    from_children(&name)
+                )
+            } else {
+                String::new()
+            };
+            let nested = defs
+                .values()
+                .filter(|child| child.parent.as_ref().is_some_and(|p| p.name == f.name.name))
+                .map(|c| format!("(routes.{} params)", quote(&c.name.name)))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let body = format!(
+                "({{ ... }}: {{ imports = registry.{name}{extra_imports}; config = {whole}.lib.mkMerge ([ {{ _module.args = params; }} ] ++ [ {nested} ]); }})"
+            );
+            let value = if let Some(eval) = eval {
+                let domain = Type::Record(Types::from([(
+                    "modules".into(),
+                    Type::List(Box::new(Type::Dyn)),
+                )]));
+                call_result(&eval.ty, &domain, &f.name.span, &f.name.span)?;
+                format!("(({}) {{ modules = [ {body} ]; }})", eval.nix)
+            } else {
+                body
+            };
+            let param = &f.parameter.name;
+            let bind = format!(
+                "let yax_{param} = v; params = inherited // {{ {} = v; }}; in",
+                quote(param)
+            );
+            let map = format!(
+                "(builtins.mapAttrs (_: v: {bind} {value}) ({}))",
+                source.nix
+            );
+            if selecting.contains(&f.name.name) {
+                let outer = if binds.is_empty() {
+                    String::new()
+                } else {
+                    format!("let {binds}in ")
+                };
+                let lifted = if ancestors.is_empty() {
+                    "[]"
+                } else {
+                    &ancestors
+                };
+                upwards.push_str(&format!("{name} = inherited: target: {outer}(builtins.concatMap (v: {bind} {lifted}{}) (builtins.attrValues ({}))); ", from_children("target"), source.nix));
+            }
+            let route = format!("{{ {dest} = {map}; }}");
+            let route = if binds.is_empty() {
+                route
+            } else {
+                format!("let {binds}in {route}")
+            };
+            functions.push_str(&format!("{name} = inherited: {route}; "));
+            options.push(format!("{{ __yaxFamilies.{name} = {whole}.lib.mkOption {{ type = {whole}.lib.types.listOf {whole}.lib.types.raw; default = []; internal = true; }}; }}"));
+            if f.parent.is_none() {
+                configs.push(format!("(routes.{name} {{}})"));
+            }
+            facts.families.insert(
+                f.name.name.clone(),
+                FamilyFacts {
+                    parameter: f.parameter.name.clone(),
+                    source: source_selection,
+                    entrypoint,
+                    parent: f.parent.as_ref().map(|n| n.name.clone()),
+                    path,
+                    args,
+                    span: f.name.span.clone(),
+                    evaluator,
+                },
+            );
+        }
+        facts.composes |= !defs.is_empty();
+        let opts = options.into_iter().fold("{}".to_string(), |a, b| {
+            format!("({whole}.lib.recursiveUpdate {a} ({b}))")
+        });
+        let projection = if !selecting.is_empty() {
+            format!(
+                "project = ({}); up = {{ {upwards} }}; ",
+                include_str!("project-module.nix")
+            )
+        } else {
+            String::new()
+        };
+        Ok((
+            opts,
+            format!(
+                "(let registry = {whole}.config.__yaxFamilies; {projection}routes = {{ {functions} }}; in {whole}.lib.mkMerge [ {} ])",
+                configs
+                    .iter()
+                    .map(|c| format!("({c})"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ),
+            slots,
+        ))
+    }
+}
+
+pub(super) fn declared_type(expr: &Expr) -> Option<Type> {
+    let Form::Call(f, arg) = &expr.form else {
+        return None;
+    };
+    let Form::Select(base, name) = &f.form else {
+        return None;
+    };
+    if !matches!(&base.form,Form::Var(n) if n=="lib") {
+        return None;
+    }
+    if name.name == "mkEnableOption" {
+        return Some(Type::Bool);
+    }
+    let Form::Record(r) = &arg.form else {
+        return None;
+    };
+    if name.name != "mkOption" || r.fields.iter().any(|(p, _)| p[0].name == "apply") {
+        return None;
+    }
+    let (_, ty) = r
+        .fields
+        .iter()
+        .find(|(p, _)| p.len() == 1 && p[0].name == "type")?;
+    fn parse(e: &Expr) -> Option<Type> {
+        let (name, item) = match &e.form {
+            Form::Call(f, x) => (f.as_ref(), Some(x.as_ref())),
+            _ => (e, None),
+        };
+        let Form::Select(base, n) = &name.form else {
+            return None;
+        };
+        if !matches!(&base.form,Form::Select(lib,types) if types.name=="types" && matches!(&lib.form,Form::Var(n) if n=="lib"))
+        {
+            return None;
+        }
+        Some(match n.name.as_str() {
+            "str" | "lines" => Type::String,
+            "bool" => Type::Bool,
+            "int" => Type::Int,
+            "float" => Type::Float,
+            "path" => Type::Path,
+            "anything" | "raw" => Type::Dyn,
+            "attrsOf" => Type::Attrs(Box::new(parse(item?)?)),
+            "listOf" => Type::List(Box::new(parse(item?)?)),
+            _ => return None,
+        })
+    }
+    parse(ty)
+}
+
+fn option_type(ty: &Type, lib: &str) -> Option<String> {
+    let prefix = format!("{lib}.types");
+    Some(match ty {
+        Type::Attrs(v) => format!("({prefix}.attrsOf {})", option_type(v, lib)?),
+        Type::List(v) => format!("({prefix}.listOf {})", option_type(v, lib)?),
+        Type::Record(fields) => {
+            let opts = fields
+                .iter()
+                .map(|(k, v)| {
+                    Some(format!(
+                        "{} = {lib}.mkOption {{ type = {}; }};",
+                        quote(k),
+                        option_type(v, lib)?
+                    ))
+                })
+                .collect::<Option<Vec<_>>>()?
+                .join(" ");
+            format!("({prefix}.submodule {{ options = {{ {opts} }}; }})")
+        }
+        Type::Contract(_, body) | Type::View(_, body) => return option_type(body, lib),
+        Type::Named(n) => return option_type(&Type::Record(n.fields()), lib),
+        Type::Dyn | Type::Module => format!("{prefix}.raw"),
+        Type::String => format!("{prefix}.str"),
+        Type::Int => format!("{prefix}.int"),
+        Type::Bool => format!("{prefix}.bool"),
+        Type::Float => format!("{prefix}.float"),
+        Type::Path => format!("{prefix}.path"),
+        _ => return None,
+    })
+}

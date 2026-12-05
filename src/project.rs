@@ -66,6 +66,8 @@ pub struct Project<'a> {
     pub files: BTreeMap<PathBuf, Artifact>,
     pub helpers: Vec<Artifact>,
     pub unchecked: BTreeSet<String>,
+    selections: BTreeMap<PathBuf, crate::check::config::selection::Selection>,
+    schema_cache: std::cell::RefCell<BTreeMap<String, serde_json::Value>>,
     active: BTreeSet<PathBuf>,
     facts: BTreeMap<crate::check::config::Node, crate::check::config::Facts>,
     module_contexts: BTreeMap<PathBuf, crate::modules::Context>,
@@ -83,6 +85,8 @@ impl<'a> Project<'a> {
             files: BTreeMap::new(),
             helpers: Vec::new(),
             unchecked: BTreeSet::new(),
+            selections: Default::default(),
+            schema_cache: Default::default(),
             active: BTreeSet::new(),
             facts: Default::default(),
             module_contexts: Default::default(),
@@ -237,6 +241,10 @@ impl<'a> Project<'a> {
         }
         let context = self.context.clone();
         let compiled = self.analyze(&file, path, output, source, report_type, &context, None)?;
+        self.selections.insert(
+            path.to_owned(),
+            compiled.selection.bind(&BTreeMap::new(), &self.selections),
+        );
         if !compiled.facts.is_empty() {
             self.module_contexts.insert(path.to_owned(), context);
         }

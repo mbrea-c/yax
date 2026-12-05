@@ -1,0 +1,32 @@
+struct User {
+  userName: String,
+  entrypoint: Module,
+}
+
+struct Host {
+  users: Attrs<User>,
+}
+
+pub module Fleet({ config, inputs, ... }) {
+  import modules [pkg::features::Accounts];
+  family Systems params(host: Host) for (name, host) in config.inventory at systems[name] using args =>
+    inputs.nixpkgs.lib.nixosSystem({
+      system: "x86_64-linux",
+      modules: args.modules,
+    });
+  family Accounts within Systems params(user: User) for (login, user) in host.users at users.users[login];
+  family Homes within Systems params(user: User) for (login, user) in host.users at "home-manager".users[login]
+    entrypoint user.entrypoint;
+  options: {
+    inventory: Opt::new(Value<Attrs<Host>> {}),
+    systems: Opt::new(Value<Attrs<Dyn>> {}),
+  },
+  config: {
+    inventory.nixframe: Host {
+      users: {
+        manuel: User { userName: "manuel", entrypoint: pkg::users::Manuel },
+        guest: User { userName: "guest", entrypoint: pkg::users::Guest },
+      },
+    },
+  },
+}

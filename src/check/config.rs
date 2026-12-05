@@ -1,6 +1,10 @@
 use super::*;
+
+mod families;
+pub(crate) mod selection;
 use crate::modules::{discovery_files, source, source_path};
 use crate::parser::parse;
+use selection::Selection;
 
 pub(crate) type Node = (PathBuf, usize);
 pub(crate) type OptionPath = Vec<String>;
@@ -91,6 +95,7 @@ impl Policy {
 
 #[derive(Clone)]
 pub(crate) struct Write {
+    pub selection: Selection,
     pub origin: OptionPath,
     pub path: OptionPath,
     pub span: Span,
@@ -106,6 +111,14 @@ pub(crate) struct Destination {
 
 #[derive(Clone, Default)]
 pub(crate) struct Facts {
+    pub defaults: Vec<(OptionPath, Selection)>,
+    pub families: BTreeMap<String, FamilyFacts>,
+    pub contributions: Vec<(AttributeKey, Node)>,
+    pub contribution_captures: BTreeMap<Node, BTreeSet<String>>,
+    pub typed_options: BTreeMap<OptionPath, Type>,
+    pub foreign: Vec<(Span, Option<String>)>,
+    pub static_config: Vec<(OptionPath, String)>,
+    pub evaluator: Option<String>,
     pub parent: Option<usize>,
     pub destinations: BTreeMap<OptionPath, Destination>,
     pub identity: Option<(PathBuf, String)>,
@@ -118,6 +131,18 @@ pub(crate) struct Facts {
     pub writes: Vec<Write>,
     pub reads: BTreeSet<OptionPath>,
 }
+#[derive(Clone)]
+pub(crate) struct FamilyFacts {
+    pub parameter: String,
+    pub source: Selection,
+    pub entrypoint: Option<(Selection, Span)>,
+    pub parent: Option<String>,
+    pub path: OptionPath,
+    pub args: Types,
+    pub span: Span,
+    pub evaluator: Option<String>,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Specialization {
     pub args: Option<Types>,
@@ -147,7 +172,12 @@ pub(super) fn module_value_type(
 pub(crate) fn module_type(ty: &Type) -> bool {
     matches!(
         ty,
-        Type::Dyn | Type::Path | Type::Record(_) | Type::Function(..) | Type::ModuleValue { .. }
+        Type::Dyn
+            | Type::Module
+            | Type::Path
+            | Type::Record(_)
+            | Type::Function(..)
+            | Type::ModuleValue { .. }
     )
 }
 
@@ -316,6 +346,8 @@ impl Checker<'_> {
             local.insert(a.name.clone(), Type::Dyn);
         }
         let mut imports = Vec::new();
+        let mut native_imports = Vec::new();
+        let mut foreign_imports = Vec::new();
         for expr in &m.imports {
             let mut free = BTreeSet::new();
             // A module literal is already selected. Its body is evaluated later.
@@ -345,6 +377,17 @@ impl Checker<'_> {
                     format!("expected a module import, found {}", value.ty),
                 ));
             }
+            if target.is_none() {
+                facts.foreign.push((
+                    expr.span.clone(),
+                    families::schema_expression(expr, self.path),
+                ));
+            }
+            if target.is_some() {
+                native_imports.push(format!("({})", value.nix));
+            } else {
+                foreign_imports.push(format!("({})", value.nix));
+            }
             facts.imports.push((target, expr.span.clone()));
             imports.push(format!("({})", value.nix));
         }
@@ -367,7 +410,9 @@ impl Checker<'_> {
                         facts
                             .imports
                             .push((Some((path.clone(), decl.span.start)), span.clone()));
-                        imports.push(format!("({})", self.reference(&path, n)));
+                        let value = format!("({})", self.reference(&path, n));
+                        native_imports.push(value.clone());
+                        imports.push(value);
                     }
                 }
             }
@@ -376,7 +421,7 @@ impl Checker<'_> {
         while pattern.fields.iter().any(|(p, _)| p.key.name == whole) {
             whole.push('\'');
         }
-        let options = match &m.options {
+        let mut options = match &m.options {
             Some(expr) => {
                 self.module_options(expr, &local, &mut facts, &[], &format!("{whole}.lib"))?
             }
@@ -384,7 +429,19 @@ impl Checker<'_> {
         };
         // Lower config once with ordinary lexical scope. The module system owns merge and evaluation.
         let config = self.expr(&m.config, &local)?;
-        self.module_writes(&m.config, &[], &mut facts)?;
+        self.module_writes(&m.config, &[], &mut facts, &BTreeMap::new())?;
+        families::schema_config(
+            &m.config,
+            self.path,
+            &mut Vec::new(),
+            &mut facts.static_config,
+        );
+        let mut config = config.nix;
+        let mut slots = String::new();
+        if !m.families.is_empty() || !m.contributions.is_empty() {
+            (options, config, slots) =
+                self.compile_families(m, &local, &mut facts, &whole, options, config)?;
+        }
         let key = name.map_or_else(String::new, |n| {
             let root = self
                 .context
@@ -407,14 +464,31 @@ impl Checker<'_> {
                 quote(&format!(":yax:{id}"))
             )
         });
+        // The projection adapter asks a native module for its import edges and
+        // family contributions. Normal Nix callers retain the original formals.
+        let ordinary = format!("definition // {{ imports = [ {} ]; }}", imports.join(" "));
+        let closed_check = if pattern.open {
+            String::new()
+        } else {
+            let names = pattern
+                .fields
+                .iter()
+                .map(|(p, _)| quote(&p.key.name))
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!(
+                "if builtins.removeAttrs {whole} [ {names} ] != {{}} then throw \"unexpected module argument\" else "
+            )
+        };
+        pattern.open = true;
         let body = Expr {
             span: m.config.span.clone(),
             form: Form::Native(
                 Type::Dyn,
                 format!(
-                    "{{ {key}imports = [ {} ]; options = {options}; config = {}; }}",
-                    imports.join(" "),
-                    config.nix
+                    "let definition = {{ {key}options = {options}; config = {config}; }}; yaxSlots = {{ {slots} }}; in if {whole} ? \"yax/families\" then definition // {{ native = [ {} ]; foreign = [ {} ]; slots = yaxSlots; }} else {closed_check}{ordinary}",
+                    native_imports.join(" "),
+                    foreign_imports.join(" ")
                 ),
             ),
         };
@@ -432,6 +506,11 @@ impl Checker<'_> {
         prefix: &[String],
         lib: &str,
     ) -> Result<String> {
+        if let Some((ty, nix)) = self.value_option(expr, lib)? {
+            facts.typed_options.insert(prefix.to_vec(), ty);
+            facts.options.insert(prefix.to_vec(), None);
+            return Ok(nix);
+        }
         if let Some((policy, record)) = Policy::parse(expr) {
             if prefix.is_empty() {
                 return Err(Error::at(
@@ -547,10 +626,39 @@ impl Checker<'_> {
                 format!("expected an option declaration, found {}", value.ty),
             ));
         }
+        if facts.requested.contains("lib")
+            && let Some(ty) = families::declared_type(expr)
+        {
+            facts.typed_options.insert(prefix.to_vec(), ty);
+        }
+        // A foreign option declaration may supply a default or transform the
+        // merged value. Do not infer a module target from writes alone.
+        let default = match &expr.form {
+            Form::Call(fun, arg) if matches!(&fun.form, Form::Select(base, k) if k.name == "mkOption" && matches!(&base.form, Form::Var(n) if n == "lib") && facts.requested.contains("lib")) => {
+                match &arg.form {
+                    Form::Record(r) if !r.fields.iter().any(|(p, _)| p[0].name == "apply") => r
+                        .fields
+                        .iter()
+                        .find(|(p, _)| p[0].name == "default")
+                        .map(|(_, v)| self.selection(v)),
+                    _ => Some(Selection::Unknown),
+                }
+            }
+            _ => Some(Selection::Unknown),
+        };
+        if let Some(v) = default {
+            facts.defaults.push((prefix.to_vec(), v));
+        }
         facts.options.insert(prefix.to_vec(), None);
         Ok(value.nix)
     }
-    fn module_writes(&mut self, expr: &Expr, path: &[String], facts: &mut Facts) -> Result<()> {
+    fn module_writes(
+        &mut self,
+        expr: &Expr,
+        path: &[String],
+        facts: &mut Facts,
+        bindings: &BTreeMap<String, Selection>,
+    ) -> Result<()> {
         if let Form::Record(record) = &expr.form
             && record.constructor.is_none()
             && record.methods.is_empty()
@@ -559,7 +667,7 @@ impl Checker<'_> {
             for (keys, value) in &record.fields {
                 let mut next = path.to_vec();
                 next.extend(keys.iter().map(|k| k.name.clone()));
-                self.module_writes(value, &next, facts)?;
+                self.module_writes(value, &next, facts, bindings)?;
             }
             return Ok(());
         }
@@ -571,6 +679,7 @@ impl Checker<'_> {
             };
             if let Form::Select(base, key) = &op.form
                 && facts.requested.contains("lib")
+                && !bindings.contains_key("lib")
                 && matches!(&base.form,Form::Var(n) if n == "lib")
                 && matches!(
                     (key.name.as_str(), cond),
@@ -586,11 +695,17 @@ impl Checker<'_> {
                         format!("expected Bool, found {ty}"),
                     ));
                 }
-                return self.module_writes(value, path, facts);
+                return self.module_writes(value, path, facts, bindings);
             }
         }
-        if let Form::Let(_, body) = &expr.form {
-            return self.module_writes(body, path, facts);
+        if let Form::Let(defs, body) = &expr.form {
+            let mut local = bindings.clone();
+            for i in binding_order(defs)? {
+                let (key, value) = &defs[i];
+                let selection = self.selection_in(value, &local);
+                local.insert(key.name.clone(), selection);
+            }
+            return self.module_writes(body, path, facts, &local);
         }
         let ty = self
             .module_types
@@ -607,8 +722,13 @@ impl Checker<'_> {
         let config_read = (matches!(&base.form,Form::Var(n) if n=="config")
             && facts.requested.contains("config"))
         .then_some(keys);
-        let mut leaves = vec![(path.to_vec(), ty, config_read)];
-        while let Some((path, ty, read)) = leaves.pop() {
+        let mut leaves = vec![(
+            path.to_vec(),
+            ty,
+            config_read,
+            self.selection_in(expr, bindings),
+        )];
+        while let Some((path, ty, read, selection)) = leaves.pop() {
             if let Type::Record(fields) = &ty
                 && !fields.is_empty()
             {
@@ -620,12 +740,18 @@ impl Checker<'_> {
                         p.push(key.clone());
                         p
                     });
-                    leaves.push((child, value.clone(), child_read));
+                    leaves.push((
+                        child,
+                        value.clone(),
+                        child_read,
+                        selection.clone().field(key),
+                    ));
                 }
                 continue;
             }
             let module = self.module_node(&ty);
             facts.writes.push(Write {
+                selection,
                 origin: path.clone(),
                 path,
                 span: expr.span.clone(),

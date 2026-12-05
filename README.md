@@ -363,6 +363,62 @@ The [modules example](examples/modules) defines Alice's and Bob's homes in
 separate contributions. The flake check evaluates the exported module with
 Nixpkgs and checks the merged values.
 
+### Parameterized module families
+
+A family gives each entry in a typed attribute set its own module evaluation.
+The [fleet package](examples/families/fleet.yax) declares one system per host.
+Inside each system it uses the host's accounts twice, once for NixOS account
+definitions and once for Home Manager configurations.
+
+```yax
+family Homes within Systems params(user: User)
+  for (login, user) in host.users at "home-manager".users[login]
+  entrypoint user.entrypoint;
+```
+
+The inventory key determines the destination. Each row supplies the family
+parameter and can point directly to a Yax module.
+
+```yax
+struct User { userName: String, entrypoint: Module }
+
+# In the host's users
+manuel: User { userName: "manuel", entrypoint: pkg::users::Manuel },
+guest: User { userName: "guest", entrypoint: pkg::users::Guest },
+```
+
+Manuel’s module imports Tyrian and Zathura. Zathura can read the Boolean that
+Tyrian declares. Guest’s module enables Git. A write to the Tyrian option in
+Guest’s module fails checking. A shared home contribution must typecheck for
+every selected entrypoint. Families without an entrypoint use their shared
+contributions for every row.
+
+A selected feature can also `contribute Systems`. Two users on one host can
+select the same named feature and its system contribution applies once on that
+host. Its home contribution still receives each selected user's own parameter.
+The checker follows module references through records, Yax imports and both
+branches of a conditional. A selector whose possible modules cannot be
+determined, such as one read from an opaque Nix value, produces a diagnostic.
+
+Declare the families and their parent relationships in the coordinating module.
+Contributions may live anywhere in its module import graph. The destination of
+an ordinary family must be an option declared as an attribute set of submodules.
+A family with `using` stores evaluator results at an attribute-set output.
+`Opt::new(Value<Attrs<Host>> {})` declares the inventory and its element type.
+
+The example passes the module list to the pinned `nixpkgs.lib.nixosSystem`
+and imports the pinned Home Manager NixOS module in the system family. Removing
+that import makes the home destination invalid. Yax queries the evaluator's
+option metadata for the paths used by the program and caches queries within a
+project check. Foreign modules must expose a uniform schema for a family.
+Unsupported foreign option types and reads through an unknown `apply` cannot
+be certified. Nix still evaluates option values, priorities, and merge functions.
+
+```sh
+yax check examples/families
+nix eval --json "$(yax flake-ref examples/families)#nixosConfigurations.nixframe.config.home-manager.users.manuel.programs.zathura.extraConfig"
+```
+
 ## Install or develop with Nix
 
 From this checkout, `nix build` builds the CLI and LSP, and

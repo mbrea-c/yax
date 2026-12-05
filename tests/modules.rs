@@ -231,3 +231,220 @@ Root"#;
         "homes.alice.port expects Int, found String",
     );
 }
+
+#[test]
+fn family_contexts_are_checked_before_any_inventory_is_known() {
+    let w = Workspace::new();
+    let src = include_str!("fixtures/families.yax");
+    w.write("fleet.yax", src);
+    ok(w.cli(&["check", "fleet.yax", "--module", "Fleet"]));
+    let formatted = ok(w.stdin(&["fmt", "-"], src.as_bytes()));
+    assert_eq!(formatted, ok(w.stdin(&["fmt", "-"], formatted.as_bytes())));
+    w.write("fleet.yax", &formatted);
+    ok(w.cli(&["compile", "fleet.yax"]));
+
+    for (before, after, reason) in [
+        (
+            "Accounts, Tyrian, Zathura",
+            "Accounts, Zathura",
+            "homes.<Homes>: unknown field programs",
+        ),
+        ("user.userName", "user.typo", "unknown field typo"),
+        ("host.label", "host.missing", "unknown field missing"),
+        (
+            "at homes[login]",
+            "at elsewhere[login]",
+            "declared keyed submodule option",
+        ),
+        ("in host.users", "in host.label", "inventory expects Attrs"),
+        (
+            "host: Host",
+            "host: String",
+            "cannot select users on String",
+        ),
+        (
+            "contribute Homes({ lib",
+            "contribute Typo({ lib",
+            "unknown family Typo",
+        ),
+        (
+            "Homes within Systems",
+            "Homes within Homes",
+            "cyclic family",
+        ),
+        (
+            "programs.tyrian.enable: true",
+            "programs.tyrian.enable: 1",
+            "expects Bool",
+        ),
+    ] {
+        w.write("fleet.yax", &src.replace(before, after));
+        fails(w.cli(&["check", "fleet.yax", "--module", "Fleet"]), reason);
+    }
+}
+
+#[test]
+fn module_valued_entrypoints_check_each_selected_graph() {
+    let w = Workspace::new();
+    let source = include_str!("fixtures/entrypoints.yax");
+    let check = |s: &str| {
+        w.write("fleet.yax", s);
+        w.cli(&["check", "fleet.yax", "--module", "Fleet"])
+    };
+    ok(check(source));
+    let formatted = ok(w.stdin(&["fmt", "-"], source.as_bytes()));
+    assert_eq!(formatted, ok(w.stdin(&["fmt", "-"], formatted.as_bytes())));
+    ok(check(&formatted));
+    let lexical = source
+        .replace("module Fleet(", "let user = module(")
+        .replace("}\nFleet", "}; in user");
+    w.write("lexical.yax", &lexical);
+    ok(w.cli(&["check", "lexical.yax"]));
+    assert!(!formatted.contains("for (login,\n"));
+
+    // Guest is also imported by Personal. A declaration provided by Radio in
+    // Personal cannot make a write in the independently selected Guest valid.
+    let invalid_guest = source.replace(
+        "config: { login: user.userName }",
+        "config: { login: user.userName, radioUser: user.userName }",
+    );
+    fails(check(&invalid_guest), "radioUser");
+    ok(check(
+        &invalid_guest.replace("entrypoint: Guest", "entrypoint: Personal"),
+    ));
+    fails(
+        check(&invalid_guest.replace(
+            "entrypoint: Guest",
+            "entrypoint: if true then Personal else Guest",
+        )),
+        "radioUser",
+    );
+    fails(
+        check(&invalid_guest.replace(
+            "entrypoint: Guest",
+            "entrypoint: let chosen = if true then Personal else Guest; in chosen",
+        )),
+        "radioUser",
+    );
+    fails(
+        check(&source.replace("entrypoint: Guest", "entrypoint: 42")),
+        "Module",
+    );
+    w.write("opaque.nix", "x: x");
+    fails(
+        check(&source.replace(
+            "entrypoint: Guest",
+            "entrypoint: if true then Personal else import ./opaque.nix",
+        )),
+        "cannot determine every module",
+    );
+    fails(
+        check(&source.replace(
+            "entrypoint user.entrypoint",
+            "entrypoint import ./opaque.nix",
+        )),
+        "cannot determine every module",
+    );
+
+    let captured = source
+        .replace("module Radio {", "module Radio({ user, ... }) {")
+        .replace("devices: [\"rtl-sdr\"]", "devices: [user.userName]");
+    fails(check(&captured), "captures user");
+    let shared = source.replace(
+        "import modules [Accounts];",
+        "import modules [Accounts]; contribute Homes { radioUser: \"shared\" }",
+    );
+    fails(check(&shared), "radioUser");
+    let imported = source.replace(
+        "entrypoint: Guest",
+        "entrypoint: (import ./entries.yax).guest",
+    );
+    w.write(
+        "entries.yax",
+        "module Other { typo: true }\n{ guest: Other }",
+    );
+    fails(check(&imported), "typo");
+    let conditional_import = source.replace(
+        "entrypoint: Guest",
+        "entrypoint: (import ./entries.yax).candidate",
+    );
+    w.write(
+        "entries.yax",
+        "module A {} module B { typo: true } { candidate: if true then A else B }",
+    );
+    fails(check(&conditional_import), "typo");
+    w.write(
+        "entries.yax",
+        "module A {} module B {} { candidate: if true then A else B }",
+    );
+    ok(check(&conditional_import));
+}
+
+#[test]
+fn foreign_keyed_destinations_come_from_the_evaluators_imports() {
+    let w = Workspace::new();
+    // A tiny evaluator with the same public options API as lib.evalModules.
+    // No registry or network is needed for the positive and negative cases.
+    w.write("eval.nix",r#"{ modules }: { options = if modules == [] then {} else (import (builtins.head modules)).options; }"#);
+    w.write(
+        "accounts.nix",
+        r#"{
+      options.accounts = {
+        _type = "option";
+        type = { name = "attrsOf"; nestedTypes.elemType = rec {
+          name = "submodule"; getSubModules = []; substSubModules = _: { inherit getSubOptions; };
+          getSubOptions = _: { enabled = { _type = "option"; type.name = "bool"; }; };
+        }; };
+      };
+    }"#,
+    );
+    let src = r#"
+    module Bind { contribute Systems { import modules [./accounts.nix]; } }
+    module Feature { contribute Homes { enabled: true } }
+    module Root {
+      import modules [Bind, Feature];
+      family Systems params(host: String) for (key, host) in {} at systems[key] using import ./eval.nix;
+      family Homes within Systems params(user: String) for (login, user) in {} at accounts[login];
+      options: { systems: Opt::new(Value<Attrs<Dyn>> {}) },
+    }
+    Root"#;
+    w.write("root.yax", src);
+    ok(w.cli(&["check", "root.yax"]));
+    w.write("root.yax", &src.replace("Bind, Feature", "Feature"));
+    fails(
+        w.cli(&["check", "root.yax"]),
+        "declared keyed submodule option at systems.<Systems>.accounts",
+    );
+    w.write("root.yax", &src.replace("enabled: true", "enabled: 25"));
+    fails(
+        w.cli(&["check", "root.yax"]),
+        "accounts.<Homes>.enabled expects Bool",
+    );
+}
+
+#[test]
+fn ordinary_evaluator_calls_use_the_locked_flake_input_before_export() {
+    let w = Workspace::new();
+    w.write(
+        "platform/flake.nix",
+        r#"{
+      outputs = _: { lib.nixosSystem = { modules }: {
+        options.enabled = { _type = "option"; type.name = "bool"; };
+      }; };
+    }"#,
+    );
+    let package = r#"module Host { enabled: true }
+    {
+      package.name: "local-platform",
+      inputs.platform: { kind: "flake", path: "./platform" },
+      outputs: inputs => { machine: inputs.platform.lib.nixosSystem({ modules: [Host] }) },
+    }"#;
+    w.write("package.yax", package);
+    ok(w.cli(&["lock"]));
+    ok(w.cli(&["check"]));
+    w.write(
+        "package.yax",
+        &package.replace("enabled: true", "enabled: 123"),
+    );
+    fails(w.cli(&["check"]), "option enabled expects Bool, found Int");
+}

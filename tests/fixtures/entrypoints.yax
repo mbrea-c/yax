@@ -1,0 +1,57 @@
+struct User { userName: String, entrypoint: Module }
+struct Host { users: Attrs<User> }
+
+module Radio {
+  contribute Systems {
+    options: { devices: Opt::new(Strings {}) },
+    config: { devices: ["rtl-sdr"] },
+  }
+  contribute Homes({ user, ... }) {
+    options: { radioUser: Opt::new(Str {}) },
+    config: { radioUser: user.userName },
+  }
+}
+
+module Personal {
+  import modules [Guest, Radio];
+}
+
+module Common {
+  options: { tools: Opt::new(Strings {}) },
+  config: { tools: ["git"] },
+}
+
+module Guest({ user, ... }) {
+  import modules [Common];
+  options: { login: Opt::new(Str {}) },
+  config: { login: user.userName },
+}
+
+module Accounts {
+  contribute Homes { import modules [Common]; }
+  contribute Systems {
+    options: { homes: Opt::new(AttrsOfSubmodules {}) },
+  }
+}
+
+module Fleet({ config, ... }) {
+  import modules [Accounts];
+  family Systems params(host: Host) for (key, host) in config.inventory at systems[key];
+  family Homes within Systems params(user: User) for (login, user) in host.users at homes[login]
+    entrypoint user.entrypoint;
+  options: {
+    inventory: Opt::new(Value<Attrs<Host>> {}),
+    systems: Opt::new(AttrsOfSubmodules {}),
+  },
+  config: {
+    inventory.nixframe: Host {
+      users: {
+        manuel: User { userName: "manuel", entrypoint: Personal },
+        other: User { userName: "other", entrypoint: Personal },
+        guest: User { userName: "guest", entrypoint: Guest },
+      },
+    },
+    inventory.minikit: Host { users: { guest: User { userName: "guest", entrypoint: Guest } } },
+  },
+}
+Fleet

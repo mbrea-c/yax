@@ -78,13 +78,37 @@
             yax export ${./examples/modules} -o "$TMPDIR/example"
             cp ${./tests/fixtures/module-policies.yax} "$TMPDIR/policies.yax"
             yax compile "$TMPDIR/policies.yax"
+            cp ${./tests/fixtures/families.yax} "$TMPDIR/families.yax"
+            yax compile "$TMPDIR/families.yax"
+            cp ${./tests/fixtures/entrypoints.yax} "$TMPDIR/entrypoints.yax"
+            yax compile "$TMPDIR/entrypoints.yax"
             nix --extra-experimental-features 'nix-command flakes' eval --offline --impure --expr '
               let
                 lib = import ${nixpkgs}/lib;
                 example = builtins.getFlake ("path:" + builtins.getEnv "TMPDIR" + "/example");
                 evaluated = lib.evalModules { modules = [ example.nixosModules.default ]; };
                 policies = lib.evalModules { modules = [ (import (builtins.getEnv "TMPDIR" + "/policies.nix")) ]; };
-              in assert evaluated.config.homes == {
+                fleet = inventory: (lib.evalModules { modules = [
+                  (import (builtins.getEnv "TMPDIR" + "/families.nix"))
+                  { inherit inventory; }
+                ]; }).config.systems;
+                selected = (lib.evalModules { modules = [ (import (builtins.getEnv "TMPDIR" + "/entrypoints.nix")) ]; }).config.systems;
+                users = { manuel.userName = "manuel"; guest.userName = "guest"; };
+                hosts = fleet {
+                  nixframe = { label = "laptop"; inherit users; };
+                  minikit = { label = "desktop"; users.manuel.userName = "manuel"; };
+                };
+              in assert selected.nixframe.devices == [ "rtl-sdr" ];
+              assert selected.nixframe.homes.manuel.radioUser == "manuel";
+              assert selected.nixframe.homes.other.radioUser == "other";
+              assert selected.nixframe.homes.guest == { login = "guest"; tools = [ "git" ]; };
+              assert !(selected.minikit ? devices);
+              assert fleet {} == {};
+              assert hosts.nixframe.homes.manuel.result == "laptop/manuel";
+              assert hosts.nixframe.homes.guest.result == "laptop/guest";
+              assert hosts.minikit.homes.manuel.result == "desktop/manuel";
+              assert !(hosts.minikit.homes ? guest);
+              assert evaluated.config.homes == {
                 alice = { banner = "Welcome, Alice"; greeting = "Welcome, Alice"; };
                 bob.banner = "Welcome, Bob";
               };

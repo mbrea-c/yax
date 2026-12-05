@@ -18,7 +18,7 @@ fn encoded(id: &str) -> String {
         id.bytes().map(|b| format!("{b:02x}")).collect::<String>()
     )
 }
-fn fname(id: &str) -> String {
+pub(super) fn fname(id: &str) -> String {
     if !id.contains('/') && !id.starts_with("yax-") {
         id.into()
     } else {
@@ -108,7 +108,6 @@ fn stage(root: &Path, update: Option<&[String]>) -> Result<Prepared> {
     let mut graph = Graph::load(root, &buffers, update)?;
     let refresh = update.unwrap_or_default();
     let existing_nix = graph.lock.nix.clone();
-    let (contexts, apis) = graph.contexts(&buffers, true, &mut BTreeSet::new())?;
     let scratch = Scratch::new(&std::env::temp_dir()).map_err(ioerr)?;
     let tree = scratch.0.join("release");
     let vendor = tree.join("yax-packages");
@@ -128,8 +127,7 @@ fn stage(root: &Path, update: Option<&[String]>) -> Result<Prepared> {
             }));
         }
     }
-    let mut staged: std::collections::BTreeMap<String, std::sync::Arc<Context>> =
-        std::collections::BTreeMap::new();
+    let mut snapshots = BTreeMap::new();
     for id in graph.order.iter().filter(|id| reachable.contains(*id)) {
         let n = &graph.nodes[id];
         let dir = encoded(id);
@@ -148,43 +146,7 @@ fn stage(root: &Path, update: Option<&[String]>) -> Result<Prepared> {
                 }
             }
         }
-        let mut project = Project::in_snapshot(&buffers, &dest);
-        project.context = contexts[id].clone();
-        project.context.root = Some(dest.clone());
-        for (owner, path) in &mut project.context.package_roots {
-            *path = vendor.join(encoded(owner));
-        }
-        for (child, provider) in &mut project.context.providers {
-            *provider = staged[child].clone();
-        }
-        for (name, child) in &n.edges {
-            if let Some(root) = project.context.package_roots.get(child) {
-                project
-                    .context
-                    .input_roots
-                    .insert(name.clone(), root.clone());
-            }
-        }
-        project.context.index(&buffers).map_err(|e| e.message)?;
-        staged.insert(id.clone(), std::sync::Arc::new(project.context.clone()));
-        let staged_api = check_package(&project.context, &buffers, &mut BTreeSet::new())?;
-        if staged_api != apis[id] {
-            return Err(format!(
-                "public interface of {} changed during preparation",
-                n.root.display()
-            ));
-        }
-        for source in sources {
-            if modules::package_root(&source) == Some(dest.as_path()) {
-                project
-                    .load(&source, &source.with_extension("nix"))
-                    .map_err(|d| {
-                        d.render()
-                            .replace(&*dest.to_string_lossy(), &n.root.to_string_lossy())
-                    })?;
-            }
-        }
-        crate::write_artifacts(&project, false)?;
+        snapshots.insert(id.clone(), sources);
         let me = if id.is_empty() {
             "external.self".into()
         } else {
@@ -265,7 +227,6 @@ fn stage(root: &Path, update: Option<&[String]>) -> Result<Prepared> {
     }
     wrapper.push_str(&format!("outputs = external: let\n{values}in root // {{ yaxTypeSignatures = builtins.fromJSON (builtins.readFile ./yax-interface.json); }};\n}}\n"));
     fs::write(tree.join("flake.nix"), wrapper).map_err(ioerr)?;
-    fs::write(tree.join("yax-interface.json"), json(&apis[""])?).map_err(ioerr)?;
     let lockfile = tree.join("flake.lock");
     if !graph.lock.nix.is_null() {
         fs::write(&lockfile, json(&graph.lock.nix)?).map_err(ioerr)?;
@@ -300,6 +261,54 @@ fn stage(root: &Path, update: Option<&[String]>) -> Result<Prepared> {
     };
     if update.is_none() && root.join("yax.lock").exists() && existing_nix != graph.lock.nix {
         return Err("Nix flake inputs changed. Run yax lock to record their pins".into());
+    }
+    // Evaluate option schemas against the revisions that will actually be exported.
+    // Lock discovery only needs the flake input declarations and the source trees.
+    let (contexts, apis) = graph.contexts(&buffers, true, &mut BTreeSet::new())?;
+    fs::write(tree.join("yax-interface.json"), json(&apis[""])?).map_err(ioerr)?;
+    let mut staged: std::collections::BTreeMap<String, std::sync::Arc<Context>> =
+        std::collections::BTreeMap::new();
+    for id in graph.order.iter().filter(|id| reachable.contains(*id)) {
+        let dest = vendor.join(encoded(id));
+        let n = &graph.nodes[id];
+        let sources = snapshots.remove(id).unwrap();
+        let mut project = Project::in_snapshot(&buffers, &dest);
+        project.context = contexts[id].clone();
+        project.context.root = Some(dest.clone());
+        for (owner, path) in &mut project.context.package_roots {
+            *path = vendor.join(encoded(owner));
+        }
+        for (child, provider) in &mut project.context.providers {
+            *provider = staged[child].clone();
+        }
+        for (name, child) in &n.edges {
+            if let Some(root) = project.context.package_roots.get(child) {
+                project
+                    .context
+                    .input_roots
+                    .insert(name.clone(), root.clone());
+            }
+        }
+        project.context.index(&buffers).map_err(|e| e.message)?;
+        staged.insert(id.clone(), std::sync::Arc::new(project.context.clone()));
+        let staged_api = check_package(&project.context, &buffers, &mut BTreeSet::new())?;
+        if staged_api != apis[id] {
+            return Err(format!(
+                "public interface of {} changed during preparation",
+                n.root.display()
+            ));
+        }
+        for source in sources {
+            if modules::package_root(&source) == Some(dest.as_path()) {
+                project
+                    .load(&source, &source.with_extension("nix"))
+                    .map_err(|d| {
+                        d.render()
+                            .replace(&*dest.to_string_lossy(), &n.root.to_string_lossy())
+                    })?;
+            }
+        }
+        crate::write_artifacts(&project, false)?;
     }
     for (alias, local) in &mut graph.lock.locals {
         if local.nar_hash.is_empty() {

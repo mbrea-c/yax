@@ -313,6 +313,8 @@ pub enum NameRole {
     MethodOperator,
     Variant,
     FieldSeparator,
+    StatementEnd,
+    IndexStart,
     FieldGroup,
     Keyword,
 }
@@ -585,6 +587,8 @@ enum TypeContext {
 
 #[derive(Default)]
 struct ModuleStatements {
+    families: Vec<Family>,
+    contributions: Vec<(AttributeKey, Expr)>,
     imports: Vec<Expr>,
     discoveries: Vec<(String, Span)>,
 }
@@ -1118,6 +1122,38 @@ impl<'a> Parser<'a, '_> {
         let mut keys = BTreeSet::<Vec<String>>::new();
         while !self.take("}") {
             let span = self.cur().span.clone();
+            if let Some(stmts) = statements.as_deref_mut()
+                && self
+                    .tokens
+                    .get(self.i + 1)
+                    .is_some_and(|t| t.kind == Kind::Word)
+            {
+                if self.cur().text == "family" {
+                    stmts.families.push(self.family()?);
+                    continue;
+                }
+                if self.cur().text == "contribute" {
+                    self.keyword("contribute")?;
+                    let family = self.named_key(NameRole::Type)?;
+                    let start = self.cur().span.start;
+                    let form = self.config_module()?;
+                    stmts.contributions.push((
+                        family,
+                        Expr {
+                            form,
+                            span: start..self.tokens[self.i - 1].span.end,
+                        },
+                    ));
+                    (self.mark)(self.tokens[self.i - 1].span.start, NameRole::StatementEnd);
+                    if self.take(",") {
+                        (self.mark)(
+                            self.tokens[self.i - 1].span.start,
+                            NameRole::OptionalDelimiter,
+                        );
+                    }
+                    continue;
+                }
+            }
             if let Some(statements) = statements.as_deref_mut()
                 && matches!(self.cur().text, "import" | "discover")
                 && self
@@ -1209,7 +1245,13 @@ impl<'a> Parser<'a, '_> {
 
         (self.mark)(
             open,
-            if payload || (fields.len() == 1 && methods.is_empty()) {
+            if payload
+                || (fields.len() == 1
+                    && methods.is_empty()
+                    && statements
+                        .as_ref()
+                        .is_none_or(|s| s.families.is_empty() && s.contributions.is_empty()))
+            {
                 NameRole::CompactFieldGroup
             } else {
                 NameRole::FieldGroup
@@ -1222,6 +1264,83 @@ impl<'a> Parser<'a, '_> {
             methods,
         }))
     }
+    fn keyword(&mut self, word: &str) -> Result<()> {
+        let start = self.cur().span.start;
+        self.expect(word)?;
+        (self.mark)(start, NameRole::Keyword);
+        Ok(())
+    }
+
+    fn family(&mut self) -> Result<Family> {
+        self.keyword("family")?;
+        let name = self.named_key(NameRole::Type)?;
+        let parent = if self.cur().text == "within" {
+            self.keyword("within")?;
+            Some(self.named_key(NameRole::Type)?)
+        } else {
+            None
+        };
+        self.keyword("params")?;
+        self.expect("(")?;
+        let parameter = self.named_key(NameRole::Parameter)?;
+        self.expect(":")?;
+        let ty = self.annotation(TypeContext::Annotation)?;
+        self.expect(")")?;
+        self.keyword("for")?;
+        self.expect("(")?;
+        let key = self.named_key(NameRole::Parameter)?;
+        self.expect(",")?;
+        let value = self.named_key(NameRole::Parameter)?;
+        if value.name != parameter.name || key.name == value.name {
+            return Err(Error::at(
+                value.span,
+                "expected the declared family parameter after a distinct key",
+            ));
+        }
+        self.expect(")")?;
+        self.keyword("in")?;
+        let source = self.expr()?;
+        self.keyword("at")?;
+        let mut destination = vec![self.key()?];
+        while self.take(".") {
+            destination.push(self.key()?);
+        }
+        let index_start = self.cur().span.start;
+        (self.mark)(index_start, NameRole::IndexStart);
+        self.expect("[")?;
+        let index = self.named_key(NameRole::Parameter)?;
+        if index.name != key.name {
+            return Err(Error::at(
+                index.span,
+                "family destination must use its inventory key",
+            ));
+        }
+        self.expect("]")?;
+        let entrypoint = if self.cur().text == "entrypoint" {
+            self.keyword("entrypoint")?;
+            Some(self.expr()?)
+        } else {
+            None
+        };
+        let evaluator = if self.cur().text == "using" {
+            self.keyword("using")?;
+            Some(self.expr()?)
+        } else {
+            None
+        };
+        self.expect(";")?;
+        Ok(Family {
+            name,
+            parent,
+            parameter,
+            ty,
+            source,
+            destination,
+            entrypoint,
+            evaluator,
+        })
+    }
+
     fn config_module(&mut self) -> Result<Form> {
         let (pattern, contract) = if self.take("(") {
             if self.cur().text != "{" {
@@ -1284,6 +1403,8 @@ impl<'a> Parser<'a, '_> {
         Ok(Form::Module(Box::new(ConfigModule {
             pattern,
             contract,
+            families: statements.families,
+            contributions: statements.contributions,
             imports: statements.imports,
             discoveries: statements.discoveries,
             options,

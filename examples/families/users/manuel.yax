@@ -1,0 +1,3 @@
+pub module pkg::users::Manuel {
+  import modules [pkg::features::Tyrian, pkg::features::Zathura];
+}

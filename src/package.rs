@@ -421,9 +421,43 @@ impl Graph {
     ) -> Result<(BTreeMap<String, Context>, BTreeMap<String, Api>)> {
         let mut contexts: BTreeMap<String, Context> = BTreeMap::new();
         let mut apis: BTreeMap<String, Api> = BTreeMap::new();
+        let nix_lock = std::sync::Arc::new(self.lock.nix.clone());
+        let lock_nodes = &nix_lock["nodes"];
+        let root_inputs = &lock_nodes[nix_lock["root"].as_str().unwrap_or("root")]["inputs"];
+        let nix_local_sources = std::sync::Arc::new(
+            self.nodes
+                .iter()
+                .filter_map(|(id, n)| {
+                    let dep = n.flake.as_ref()?;
+                    let url = dep.path.as_deref().or(dep.url.as_deref())?;
+                    if dep.path.is_none()
+                        && !url.starts_with("path:")
+                        && !url.starts_with('.')
+                        && !url.starts_with('/')
+                    {
+                        return None;
+                    }
+                    let key = root_inputs[export::fname(id)].as_str()?;
+                    Some((
+                        key.to_owned(),
+                        absolute(&n.root.join(url.trim_start_matches("path:"))),
+                    ))
+                })
+                .collect::<BTreeMap<_, _>>(),
+        );
         for id in &self.order {
             let node = &self.nodes[id];
             let mut context = Context {
+                nix_lock: nix_lock.clone(),
+                nix_local_sources: nix_local_sources.clone(),
+                nix_inputs: node
+                    .edges
+                    .iter()
+                    .filter(|(_, target)| {
+                        !self.nodes.get(*target).is_some_and(|n| n.package.is_some())
+                    })
+                    .map(|(name, _)| (name.clone(), export::fname(&edge(id, name))))
+                    .collect(),
                 root: Some(node.root.clone()),
                 instance: id.clone(),
                 package_roots: self

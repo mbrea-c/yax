@@ -5,6 +5,10 @@ use crate::check::{
 };
 use crate::syntax::Error;
 
+mod families;
+mod foreign;
+use families::FamilyInstance;
+
 type Arguments = Option<Types>;
 type Member = (Node, Arguments);
 
@@ -14,11 +18,23 @@ struct Checked {
     scopes: BTreeMap<Node, Vec<crate::check::config::Scope>>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Instance {
     modules: Vec<Member>,
     writes: Vec<(Node, Write)>,
     children: BTreeMap<OptionPath, Instance>,
+    families: Vec<FamilyInstance>,
+    typed_options: BTreeMap<OptionPath, Type>,
+    schema: Option<foreign::Schema>,
+    applied: BTreeSet<OptionPath>,
+    foreign_types: BTreeSet<OptionPath>,
+    alternatives: BTreeMap<OptionPath, Vec<Type>>,
+    family: bool,
+    evaluated_output: bool,
+    templates: BTreeMap<(OptionPath, String), Instance>,
+    projected: BTreeMap<Node, BTreeSet<String>>,
+    overlaps: Vec<(OptionPath, Instance)>,
+    foreign_destinations: BTreeSet<OptionPath>,
     policies: BTreeMap<OptionPath, Option<Policy>>,
     destinations: BTreeMap<OptionPath, crate::check::config::Destination>,
     open: bool,
@@ -79,7 +95,13 @@ impl Project<'_> {
         report: &mut ReportType<'_>,
         partial: bool,
     ) -> Result<(), Diagnostic> {
+        let schema = self
+            .facts
+            .get(root)
+            .and_then(|f| f.evaluator.as_ref())
+            .map(|e| foreign::Schema::new(&root.0, e.clone()));
         let mut instance = Instance {
+            schema,
             partial,
             ..Default::default()
         };
@@ -147,6 +169,19 @@ impl Project<'_> {
                             node.0.display()
                         ),
                     ));
+                }
+                for (path, ty) in &facts.typed_options {
+                    if instance
+                        .typed_options
+                        .insert(path.clone(), ty.clone())
+                        .is_some_and(|old| old != *ty)
+                    {
+                        return Err(self.diagnostic(
+                            &node,
+                            &(node.1..node.1),
+                            format!("incompatible declarations for {}", dotted(prefix, path)),
+                        ));
+                    }
                 }
                 for (path, schema) in &facts.destinations {
                     let dest = instance.destinations.entry(path.clone()).or_default();
@@ -225,6 +260,7 @@ impl Project<'_> {
                 }
             }
         }
+        self.collect_families(instance, prefix)?;
         let deferred = instance.deferred_selections();
         // Resolve reads of deferred options in the writer's scope, before a dotted
         // definition crosses into a different instance with its own config.
@@ -254,7 +290,18 @@ impl Project<'_> {
                 let child = instance
                     .children
                     .entry(write.path[..i].to_vec())
-                    .or_default();
+                    .or_insert_with(|| {
+                        let mut child = Instance::default();
+                        if let Some((len, _)) = policy
+                            && instance.foreign_destinations.contains(&write.path[..len])
+                        {
+                            child.schema = instance
+                                .schema
+                                .as_ref()
+                                .map(|s| s.child(&write.path[..len].to_vec()));
+                        }
+                        child
+                    });
                 let dest =
                     policy.and_then(|(len, _)| instance.destinations.get(&write.path[..len]));
                 let args = dest.and_then(|d| d.args.clone());
@@ -285,9 +332,32 @@ impl Project<'_> {
             }
         }
         instance.writes = local;
+        // A literal key may or may not occur in a runtime inventory. Its own
+        // definitions must work alone and when the family is instantiated there.
+        for (key, child) in &instance.children {
+            for (_, template) in instance
+                .templates
+                .iter()
+                .filter(|((path, _), _)| path == &key[..key.len() - 1])
+            {
+                let mut combined = template.clone();
+                combined.modules.extend(child.modules.iter().cloned());
+                combined.writes.extend(child.writes.iter().cloned());
+                instance.overlaps.push((key.clone(), combined));
+            }
+        }
         ancestors.extend(included.iter().cloned());
-        for (key, child) in &mut instance.children {
+        for (key, child) in instance
+            .children
+            .iter_mut()
+            .chain(instance.overlaps.iter_mut().map(|(k, v)| (&*k, v)))
+        {
             let dest: Vec<_> = prefix.iter().chain(key).cloned().collect();
+            self.collect_instance(child, &dest, ancestors)?;
+        }
+        for ((path, name), child) in &mut instance.templates {
+            let mut dest: Vec<_> = prefix.iter().chain(path).cloned().collect();
+            dest.push(format!("<{name}>"));
             self.collect_instance(child, &dest, ancestors)?;
         }
         for n in included {
@@ -307,6 +377,34 @@ impl Project<'_> {
         let config = instance.readable();
         for (node, args) in &instance.modules {
             self.pending_modules.remove(node);
+            if instance.family {
+                let facts = &self.facts[node];
+                if let Some(p) = facts
+                    .reads
+                    .iter()
+                    .find(|p| (1..=p.len()).any(|n| instance.applied.contains(&p[..n])))
+                {
+                    return Err(self.diagnostic(
+                        node,
+                        &(node.1..node.1),
+                        format!(
+                            "cannot certify the result of foreign apply for {}",
+                            dotted(prefix, p)
+                        ),
+                    ));
+                }
+                if let Some((p, _)) = facts
+                    .options
+                    .iter()
+                    .find(|(p, policy)| policy.is_none() && !facts.typed_options.contains_key(*p))
+                {
+                    return Err(self.diagnostic(
+                        node,
+                        &(node.1..node.1),
+                        format!("unknown option contract in family at {}", dotted(prefix, p)),
+                    ));
+                }
+            }
             let facts = &self.facts[node];
             let outer = facts
                 .parent
@@ -314,6 +412,7 @@ impl Project<'_> {
                 .cloned()
                 .unwrap_or_default();
             if outer.is_empty()
+                && facts.families.is_empty()
                 && (facts.requested.is_empty()
                     || (!facts.requested.contains("config") && args.is_none()))
             {
@@ -381,7 +480,72 @@ impl Project<'_> {
         }
         for (node, write) in &instance.writes {
             let name = dotted(prefix, &write.path);
-            if let Some(policy) = instance.policies.get(&write.path) {
+            if (instance.family || instance.schema.is_some() || !instance.templates.is_empty())
+                && (write.path.is_empty()
+                    || instance.policies.get(&write.path) == Some(&Some(Policy::AttrsOfSubmodules)))
+                && write.ty == Type::Dyn
+            {
+                return Err(self.diagnostic(node,&write.span,format!("cannot certify dynamically selected module contributions at {name}; declare a keyed family")));
+            }
+            if let Some((len, ty)) = (1..=write.path.len())
+                .find_map(|n| instance.typed_options.get(&write.path[..n]).map(|t| (n, t)))
+            {
+                let mut expected = ty.clone();
+                for key in &write.path[len..] {
+                    expected = crate::check::selected_field(&expected, Some(key), &write.span)
+                        .map_err(|e| {
+                            self.diagnostic(node, &write.span, format!("{name}: {}", e.message))
+                        })?;
+                }
+                let actuals = checked
+                    .facts
+                    .get(node)
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|f| &f.writes)
+                    .filter(|w| w.origin == write.origin && w.span == write.span)
+                    .map(|w| &w.ty)
+                    .chain(std::iter::once(&write.ty));
+                for actual in actuals {
+                    if let Some(choices) = instance.alternatives.get(&write.path[..len]) {
+                        let fits = choices.iter().any(|choice| {
+                            let mut t = choice.clone();
+                            for key in &write.path[len..] {
+                                let Ok(next) =
+                                    crate::check::selected_field(&t, Some(key), &write.span)
+                                else {
+                                    return false;
+                                };
+                                t = next;
+                            }
+                            accepts(&t, actual) || foreign::accepts_path_string(&t, actual)
+                        });
+                        if !fits {
+                            return Err(self.diagnostic(
+                                node,
+                                &write.span,
+                                format!(
+                                    "option {name} accepts {}, found {actual}",
+                                    choices
+                                        .iter()
+                                        .map(ToString::to_string)
+                                        .collect::<Vec<_>>()
+                                        .join(" or ")
+                                ),
+                            ));
+                        }
+                    } else if !accepts(&expected, actual)
+                        && !(instance.foreign_types.contains(&write.path[..len])
+                            && foreign::accepts_path_string(&expected, actual))
+                    {
+                        return Err(self.diagnostic(
+                            node,
+                            &write.span,
+                            format!("option {name} expects {expected}, found {actual}"),
+                        ));
+                    }
+                }
+            } else if let Some(policy) = instance.policies.get(&write.path) {
                 if let Some(policy) = policy {
                     let expected = policy.write_type();
                     for actual in checked
@@ -457,11 +621,37 @@ impl Project<'_> {
                     .insert(format!("unchecked option {name} (foreign module)"));
             }
         }
-        for (key, child) in &instance.children {
+        for (key, child) in instance
+            .children
+            .iter()
+            .chain(instance.overlaps.iter().map(|(k, v)| (k, v)))
+        {
             let dest: Vec<_> = prefix.iter().chain(key).cloned().collect();
             self.check_instance(child, &dest, report_path, report, &mut checked.clone())?;
         }
+        for ((path, name), child) in &instance.templates {
+            let mut dest: Vec<_> = prefix.iter().chain(path).cloned().collect();
+            dest.push(format!("<{name}>"));
+            self.check_instance(child, &dest, report_path, report, &mut checked.clone())?;
+        }
         Ok(())
+    }
+}
+
+fn common_type(a: &Type, b: &Type) -> Option<Type> {
+    if a == b {
+        return Some(a.clone());
+    }
+    match (a, b) {
+        (Type::Record(left), Type::Record(right)) => Some(Type::Record(
+            left.iter()
+                .filter_map(|(k, t)| Some((k.clone(), common_type(t, right.get(k)?)?)))
+                .collect(),
+        )),
+        (Type::Attrs(left), Type::Attrs(right)) => {
+            common_type(left, right).map(|t| Type::Attrs(Box::new(t)))
+        }
+        _ => None,
     }
 }
 
@@ -542,8 +732,36 @@ impl Instance {
                 policy.map_or(Type::Dyn, Policy::read_type),
             );
         }
+        for (path, ty) in &self.typed_options {
+            insert(
+                &mut result,
+                path,
+                if self.applied.contains(path) {
+                    Type::Dyn
+                } else {
+                    ty.clone()
+                },
+            );
+        }
         for (path, child) in &self.children {
             insert(&mut result, path, child.readable());
+        }
+        // A read through an arbitrary inventory key can use only fields
+        // guaranteed in every possible entrypoint at that destination.
+        let mut common = BTreeMap::<&OptionPath, Type>::new();
+        for ((path, _), template) in &self.templates {
+            if !template.evaluated_output {
+                let next = template.readable();
+                common
+                    .entry(path)
+                    .and_modify(|t| {
+                        *t = common_type(t, &next).unwrap_or_else(|| Type::Record(Types::new()));
+                    })
+                    .or_insert(next);
+            }
+        }
+        for (path, ty) in common {
+            insert(&mut result, path, Type::Attrs(Box::new(ty)));
         }
         result
     }

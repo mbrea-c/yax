@@ -7,12 +7,24 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
     let mut tokens = lex(source)?;
     let mut optional_delimiters = BTreeSet::new();
     let mut compact_fields = BTreeSet::new();
+    let mut family_in = BTreeSet::new();
+    let mut statement_ends = BTreeSet::new();
+    let mut indices = BTreeSet::new();
     let mut patterns = BTreeSet::new();
     let mut fields = BTreeSet::new();
     let mut field_separators = BTreeSet::new();
     let mut selectors = BTreeSet::new();
     let mut names = BTreeSet::new();
     let file = parse_tokens(tokens.clone(), &mut |offset, role| {
+        if role == NameRole::StatementEnd {
+            statement_ends.insert(offset);
+        }
+        if role == NameRole::IndexStart {
+            indices.insert(offset);
+        }
+        if role == NameRole::Keyword && source[offset..].starts_with("in") {
+            family_in.insert(offset);
+        }
         if role == NameRole::OptionalDelimiter {
             optional_delimiters.insert(offset);
         } else if role == NameRole::CompactFieldGroup {
@@ -97,7 +109,8 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
             && !matches!(next, "=" | "." | ":");
         let closes_group = matches!(s, "}" | ")" | "]" | ">")
             && groups.last().is_some_and(|&(vertical, _)| vertical);
-        let closes = closes_group || (s == "in" && is_keyword);
+        let closes =
+            closes_group || (s == "in" && is_keyword && !family_in.contains(&t.span.start));
         if closes {
             indent = indent.saturating_sub(1)
         }
@@ -109,6 +122,7 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
             start_line(&mut out, indent)
         } else if !out.is_empty()
             && !empty_braces
+            && !indices.contains(&t.span.start)
             && previous.is_some_and(|p| space_between(p, t, &selectors))
         {
             out.push(' ')
@@ -145,7 +159,9 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
         }
         // The next closing bracket belongs to the current list, even when
         // this token just closed a nested group. Emit the comma before comments.
-        if (next == "]" && s != "[" && groups.last().is_some_and(|&(vertical, _)| vertical))
+        if statement_ends.contains(&t.span.start) {
+            newline = true;
+        } else if (next == "]" && s != "[" && groups.last().is_some_and(|&(vertical, _)| vertical))
             || (next == "}" && !matches!(s, "{" | ";") && groups.last() == Some(&(true, true)))
         {
             out.push(',');
@@ -290,6 +306,8 @@ fn wrap_tokens(code: &str, width: usize) -> Result<Vec<Token<'_>>> {
 
 fn wrap_line(out: &mut String, code: &str, base: usize, width: usize) -> Result<usize> {
     let tokens = wrap_tokens(code, width)?;
+    let family = tokens.first().is_some_and(|t| t.text == "family")
+        && tokens.get(1).is_some_and(|t| t.kind == Kind::Word);
     let mut depths = Vec::with_capacity(tokens.len());
     let mut columns = Vec::with_capacity(tokens.len());
     let mut column = 0;
@@ -340,7 +358,18 @@ fn wrap_line(out: &mut String, code: &str, base: usize, width: usize) -> Result<
             (start + 1..=fit)
                 .min_by_key(|&i| {
                     (
-                        break_rank(tokens[i - 1].text, &tokens[i]),
+                        if family
+                            && depths[i] == 0
+                            && tokens[i - 1].text != "."
+                            && matches!(
+                                tokens[i].text,
+                                "params" | "for" | "at" | "entrypoint" | "using"
+                            )
+                        {
+                            0
+                        } else {
+                            break_rank(tokens[i - 1].text, &tokens[i])
+                        },
                         depths[i],
                         std::cmp::Reverse(i),
                     )
@@ -412,6 +441,7 @@ fn needs_space(prev: &str, cur: &str) -> bool {
                 | "else"
                 | "if"
                 | "match"
+                | "for"
                 | ","
                 | "+"
                 | "++"

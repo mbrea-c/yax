@@ -1,0 +1,10 @@
+pub module pkg::features::Accounts({ inputs, ... }) {
+  contribute Systems {
+    import modules [inputs.home-manager.nixosModules.home-manager];
+  }
+  contribute Accounts({ user, ... }) {
+    name: user.userName,
+    isNormalUser: true,
+  }
+  contribute Homes { home.stateVersion: "24.05" }
+}

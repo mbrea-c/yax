@@ -102,6 +102,9 @@ impl Api {
 
 #[derive(Clone, Default)]
 pub struct Context {
+    pub nix_lock: std::sync::Arc<serde_json::Value>,
+    pub nix_inputs: BTreeMap<String, String>,
+    pub nix_local_sources: std::sync::Arc<BTreeMap<String, PathBuf>>,
     pub root: Option<PathBuf>,
     pub providers: BTreeMap<String, std::sync::Arc<Context>>,
     pub inputs: BTreeMap<String, Api>,

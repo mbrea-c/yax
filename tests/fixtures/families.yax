@@ -1,0 +1,35 @@
+struct User { userName: String }
+struct Host { label: String, users: Attrs<User> }
+
+module Accounts {
+  contribute Systems {
+    options: { homes: Opt::new(AttrsOfSubmodules {}) },
+  }
+}
+
+module Tyrian {
+  contribute Homes({ lib, ... }) {
+    options: { programs.tyrian.enable: lib.mkEnableOption("Tyrian palette management") },
+  }
+}
+
+module Zathura {
+  contribute Homes({ config, host, user, ... }) {
+    options: { result: Opt::new(Str {}) },
+    config: {
+      programs.tyrian.enable: true,
+      result: if config.programs.tyrian.enable then "${host.label}/${user.userName}" else "off",
+    },
+  }
+}
+
+module Fleet({ config, ... }) {
+  import modules [Accounts, Tyrian, Zathura];
+  family Systems params(host: Host) for (nameKey, host) in config.inventory at systems[nameKey];
+  family Homes within Systems params(user: User) for (login, user) in host.users at homes[login];
+  options: {
+    systems: Opt::new(AttrsOfSubmodules {}),
+    inventory: Opt::new(Value<Attrs<Host>> {}),
+  },
+}
+Fleet

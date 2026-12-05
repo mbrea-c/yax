@@ -1,0 +1,21 @@
+pub mod fleet;
+
+{
+  package.name: "editor-fleet",
+  package.discover: [./features, ./users],
+  inputs.nixpkgs: {
+    kind: "flake",
+    url: "github:NixOS/nixpkgs/nixos-unstable",
+  },
+  inputs.home-manager: {
+    kind: "flake",
+    url: "github:nix-community/home-manager",
+    inputs.nixpkgs.follows: "nixpkgs",
+  },
+  outputs: inputs => let
+    fleet = inputs.nixpkgs.lib.evalModules({
+      modules: [pkg::fleet::Fleet],
+      specialArgs: { inputs: inputs },
+    });
+  in { nixosConfigurations: fleet.config.systems },
+}
