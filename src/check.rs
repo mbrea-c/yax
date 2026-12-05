@@ -106,6 +106,12 @@ fn resolve_scoped(
             Box::new(recurse(a, cache, visiting)?),
             Box::new(recurse(b, cache, visiting)?),
         ),
+        TypeForm::Union(parts) => Type::union(
+            parts
+                .iter()
+                .map(|p| recurse(p, cache, visiting))
+                .collect::<Result<Vec<_>>>()?,
+        ),
         TypeForm::Intersection(parts) | TypeForm::Merge(parts) => {
             let contract = matches!(a.form, TypeForm::Intersection(_));
             let mut members = Vec::new();
@@ -418,6 +424,8 @@ fn resolve_name(
         "Float" => Ok(Type::Float),
         "Bool" => Ok(Type::Bool),
         "String" => Ok(Type::String),
+        "Package" => Ok(Type::Package),
+        "Json" => Ok(Type::Json),
         "Path" => Ok(Type::Path),
         "Dyn" => Ok(Type::Dyn),
         _ => {
@@ -466,6 +474,20 @@ fn compare_inner(
     }
     let fits = |e: &Type, a: &Type| compare_inner(e, a, check_receivers, strict, seen);
     match (expected, actual) {
+        (Type::Attrs(item), Type::Observed(base, fields)) => {
+            fits(expected, base) && fields.values().all(|v| fits(item, v))
+        }
+        (Type::Record(required), Type::Observed(base, fields))
+            if matches!(base.as_ref(), Type::Attrs(_)) =>
+        {
+            required
+                .iter()
+                .all(|(key, ty)| fields.get(key).is_some_and(|actual| fits(ty, actual)))
+        }
+        (_, Type::Observed(base, _)) => fits(expected, base),
+        (Type::Observed(base, _), _) => fits(base, actual),
+        (_, Type::Union(parts)) => parts.iter().all(|p| fits(expected, p)),
+        (Type::Union(parts), _) => parts.iter().any(|p| fits(p, actual)),
         (Type::Module, Type::ModuleValue { .. }) => true,
         (Type::Object(id, a), Type::Object(other, b)) => id == other && a == b,
         (Type::Named(n), Type::Named(m)) => n.id == m.id,
@@ -487,6 +509,12 @@ fn compare_inner(
         }
         (_, Type::Named(n)) => fits(expected, &Type::Record(n.fields())),
         (Type::Record(_), Type::Enum(e)) => fits(expected, &Type::Record(e.common_fields())),
+        (
+            Type::Json,
+            Type::Unit | Type::Bool | Type::Int | Type::Float | Type::String | Type::Path,
+        ) => true,
+        (Type::Json, Type::List(t) | Type::Attrs(t)) => fits(expected, t),
+        (Type::Json, Type::Record(fields)) => fields.values().all(|t| fits(expected, t)),
         (Type::Attrs(a), Type::Attrs(b)) => fits(a, b),
         (Type::Attrs(t), Type::Record(fields)) => fields.values().all(|v| fits(t, v)),
         (Type::Attrs(t), Type::OpenRecord(_)) => **t == Type::Dyn,
@@ -617,7 +645,9 @@ fn interpolation_type(ty: &Type, seen: &[&Type]) -> bool {
             active.push(schema);
             interpolation_type(&generics::shape(ty), &active)
         }
-        Type::String | Type::Path | Type::Dyn => true,
+        Type::Observed(base, _) => interpolation_type(base, seen),
+        Type::String | Type::Path | Type::Package | Type::Dyn => true,
+        Type::Union(parts) => parts.iter().all(|p| interpolation_type(p, seen)),
         Type::Record(fields) | Type::OpenRecord(fields) => match fields.get("__toString") {
             Some(Type::Function(_, ret)) => interpolation_type(ret, seen),
             Some(Type::Dyn) => true,
@@ -631,11 +661,29 @@ fn interpolation_type(ty: &Type, seen: &[&Type]) -> bool {
 }
 
 pub(crate) fn selected_field(base: &Type, name: Option<&str>, span: &Span) -> Result<Type> {
+    if let Type::Observed(base, fields) = base {
+        if let Some(t) = name.and_then(|key| fields.get(key)) {
+            return Ok(t.clone());
+        }
+        let fallback = selected_field(base, name, span)?;
+        if name.is_none() && fallback != Type::Dyn && matches!(base.as_ref(), Type::Attrs(_)) {
+            return Ok(Type::union(
+                std::iter::once(fallback).chain(fields.values().cloned()),
+            ));
+        }
+        return Ok(fallback);
+    }
     let data = match base {
         Type::Named(n) => &n.data,
         other => other,
     };
     match generics::shape(data).as_ref() {
+        Type::Union(parts) => Ok(Type::union(
+            parts
+                .iter()
+                .map(|p| selected_field(p, name, span))
+                .collect::<Result<Vec<_>>>()?,
+        )),
         Type::Dyn => Ok(Type::Dyn),
         Type::Attrs(item) => Ok(*item.clone()),
         Type::Record(fields) => match name {
@@ -665,6 +713,12 @@ fn expect(ty: &Type, v: &Value, span: &Span) -> Result<()> {
 
 fn call_result(fun: &Type, arg: &Type, fun_span: &Span, arg_span: &Span) -> Result<Type> {
     match fun {
+        Type::Union(parts) => Ok(Type::union(
+            parts
+                .iter()
+                .map(|p| call_result(p, arg, fun_span, arg_span))
+                .collect::<Result<Vec<_>>>()?,
+        )),
         Type::Overload(cases) => overload_result(cases, arg).ok_or_else(|| {
             Error::at(
                 arg_span.clone(),
@@ -704,6 +758,14 @@ fn addition_cases(left: &Type) -> Option<[(Type, Type); 2]> {
 }
 
 fn overload_result(cases: &[(Type, Type)], arg: &Type) -> Option<Type> {
+    if let Type::Union(parts) = arg {
+        return Some(Type::union(
+            parts
+                .iter()
+                .map(|p| overload_result(cases, p))
+                .collect::<Option<Vec<_>>>()?,
+        ));
+    }
     let mut results = cases
         .iter()
         .filter(|(t, _)| accepts(t, arg))
@@ -716,27 +778,41 @@ fn overload_result(cases: &[(Type, Type)], arg: &Type) -> Option<Type> {
     })
 }
 
+fn addition_type(left: &Type, right: &Type, span: &Span) -> Result<Type> {
+    use Type::{Dyn, Float, Int, Union};
+    match (left, right) {
+        (Type::Observed(base, _), t) => addition_type(base, t, span),
+        (t, Type::Observed(base, _)) => addition_type(t, base, span),
+        (Union(parts), _) => Ok(Type::union(
+            parts
+                .iter()
+                .map(|p| addition_type(p, right, span))
+                .collect::<Result<Vec<_>>>()?,
+        )),
+        (_, Union(parts)) => Ok(Type::union(
+            parts
+                .iter()
+                .map(|p| addition_type(left, p, span))
+                .collect::<Result<Vec<_>>>()?,
+        )),
+        (Dyn, Float) => Ok(Float),
+        (Dyn, t) if *t == Dyn || addition_cases(t).is_some() => Ok(Dyn),
+        _ => addition_cases(left)
+            .and_then(|cases| overload_result(&cases, right))
+            .ok_or_else(|| {
+                let message = if matches!(left, Int | Float) || matches!(right, Int | Float) {
+                    format!("expected Int or Float for numeric addition, found {left} + {right}")
+                } else {
+                    format!("cannot add {left} + {right}")
+                };
+                Error::at(span.clone(), message)
+            }),
+    }
+}
+
 fn addition(left: Value, right: Value, span: &Span, label: &str) -> Result<(Type, String)> {
     use Type::{Dyn, Float, Int};
-    let ty = if left.ty == Dyn && right.ty == Float {
-        Float
-    } else if left.ty == Dyn && (right.ty == Dyn || addition_cases(&right.ty).is_some()) {
-        Dyn
-    } else if let Some(result) =
-        addition_cases(&left.ty).and_then(|cases| overload_result(&cases, &right.ty))
-    {
-        result
-    } else {
-        let msg = if matches!(left.ty, Int | Float) || matches!(right.ty, Int | Float) {
-            format!(
-                "expected Int or Float for numeric addition, found {} + {}",
-                left.ty, right.ty
-            )
-        } else {
-            format!("cannot add {} + {}", left.ty, right.ty)
-        };
-        return Err(Error::at(span.clone(), msg));
-    };
+    let ty = addition_type(&left.ty, &right.ty, span)?;
     let operand = |v: &Value, other: &Type| {
         if v.ty == Dyn && matches!(other, Int | Float) {
             let msg = quote(&format!("{label}: expected Int or Float"));
@@ -767,6 +843,10 @@ fn join(a: &Type, b: &Type, span: &Span) -> Result<Type> {
         Ok(Type::Module)
     } else if *a == Type::Dyn || *b == Type::Dyn {
         Ok(Type::Dyn)
+    } else if matches!(a, Type::Union(_)) && accepts(a, b) {
+        Ok(a.clone())
+    } else if matches!(b, Type::Union(_)) && accepts(b, a) {
+        Ok(b.clone())
     } else if matches!(a, Type::Applied(..) | Type::OpenRecord(_)) && accepts(a, b) {
         Ok(a.clone())
     } else if matches!(b, Type::Applied(..) | Type::OpenRecord(_)) && accepts(b, a) {
@@ -783,6 +863,67 @@ fn join(a: &Type, b: &Type, span: &Span) -> Result<Type> {
 
 fn guard(value: &str, ty: &Type, label: &str) -> String {
     guard_in(value, ty, label, &BTreeMap::new(), None, 0)
+}
+
+// Test only fields and elements specified by the alternative. Forcing an
+// entire derivation or record here would also force unrelated lazy values.
+fn union_predicate(ty: &Type, deep: bool, guard: &impl Fn(&Type) -> String) -> String {
+    let sub = |t| union_predicate(t, deep, guard);
+    match ty {
+        Type::Dyn | Type::Receiver => "v: true".into(),
+        Type::Int => "builtins.isInt".into(),
+        Type::Float => "builtins.isFloat".into(),
+        Type::Bool => "builtins.isBool".into(),
+        Type::String => "builtins.isString".into(),
+        Type::Path => "builtins.isPath".into(),
+        Type::Unit => "builtins.isNull".into(),
+        Type::Function(..) | Type::Overload(_) => "builtins.isFunction".into(),
+        Type::List(_) if !deep => "builtins.isList".into(),
+        Type::Attrs(_) if !deep => "builtins.isAttrs".into(),
+        Type::Json if deep => format!(
+            "v: (builtins.tryEval (builtins.deepSeq ({}) true)).success",
+            guard(ty)
+        ),
+        Type::Json => "v: !builtins.isFunction v && builtins.typeOf v != \"external\"".into(),
+        Type::Package => include_str!("check/package.nix").trim().to_owned(),
+        Type::Union(parts) => format!(
+            "v: {}",
+            parts
+                .iter()
+                .map(|p| format!("({}) v", sub(p)))
+                .collect::<Vec<_>>()
+                .join(" || ")
+        ),
+        Type::List(t) => format!("v: builtins.isList v && builtins.all ({}) v", sub(t)),
+        Type::Attrs(t) => format!(
+            "v: builtins.isAttrs v && builtins.all ({}) (builtins.attrValues v)",
+            sub(t)
+        ),
+        Type::Record(fields) | Type::OpenRecord(fields) => {
+            let mut test = "v: builtins.isAttrs v".to_owned();
+            for (k, t) in fields {
+                let key = quote(k);
+                test.push_str(&format!(" && v ? {key}"));
+                if deep {
+                    test.push_str(&format!(" && ({}) v.{key}", sub(t)));
+                }
+            }
+            test
+        }
+        Type::Enum(e) => format!(
+            "v: builtins.isAttrs v && builtins.elem (v.__tag or null) [ {} ]",
+            e.variants
+                .keys()
+                .map(|k| quote(k))
+                .collect::<Vec<_>>()
+                .join(" ")
+        ),
+        Type::Contract(_, t) | Type::View(_, t) | Type::Object(_, t) | Type::Intersection(_, t) => {
+            sub(t)
+        }
+        Type::Named(n) => sub(&n.data),
+        _ => format!("v: (builtins.tryEval ({})).success", guard(ty)),
+    }
 }
 
 fn guard_in(
@@ -806,6 +947,7 @@ fn guard_in(
         | Type::Contract(_, shape)
         | Type::Object(_, shape)
         | Type::View(_, shape) => return nested(value, shape, label),
+        Type::Observed(base, _) => return nested(value, base, label),
         Type::Named(n) => return nested(value, &n.data, label),
         Type::Applied(template, args) => {
             let Type::Template(_, params, body) = template.as_ref() else {
@@ -849,7 +991,45 @@ fn guard_in(
         Type::Float => ("isFloat", "v".into()),
         Type::Bool => ("isBool", "v".into()),
         Type::String => ("isString", "v".into()),
-        Type::Module | Type::ModuleValue { .. } => ("isFunction", "v".into()),
+        Type::Module | Type::ModuleValue { .. } => {
+            let message = quote(&format!("{label}: expected Module"));
+            return format!(
+                "((v: if builtins.isFunction v || (builtins.isAttrs v && v._type or null == \"yax-family-module\" && builtins.isFunction (v.__yaxBind or null)) then v else throw {message}) ({value}))"
+            );
+        }
+        Type::Json => {
+            let message = quote(&format!("{label}: expected Json"));
+            return format!(
+                "(let check = v: if builtins.isList v then builtins.map check v else if builtins.isAttrs v then builtins.mapAttrs (_: check) v else if builtins.elem (builtins.typeOf v) [ \"null\" \"bool\" \"int\" \"float\" \"string\" \"path\" ] then v else throw {message}; in check ({value}))"
+            );
+        }
+        Type::Package => {
+            let message = quote(&format!("{label}: expected Package"));
+            return format!(
+                "((v: if ({}) v then v else throw {message}) ({value}))",
+                include_str!("check/package.nix").trim()
+            );
+        }
+        Type::Union(parts) => {
+            let branches = parts
+                .iter()
+                .map(|part| {
+                    let test = |deep| union_predicate(part, deep, &|t| nested("v", t, label));
+                    let checked = nested("v", part, label);
+                    format!(
+                        "{{ shallow = {}; matches = {}; check = v: {checked}; }}",
+                        test(false),
+                        test(true)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let message = quote(&format!("{label}: expected {ty}"));
+            return format!(
+                "(({}) ({value}) [ {branches} ] {message})",
+                include_str!("check/union-guard.nix")
+            );
+        }
         Type::Path => ("isPath", "v".into()),
         Type::Attrs(item) => (
             "isAttrs",
@@ -978,10 +1158,10 @@ fn guard_in(
     format!("((v: if builtins.{test} v then {body} else throw {message}) {value})")
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Access<'a> {
     Value,
-    Field(&'a str),
+    Field(Vec<&'a str>, usize, usize),
     Method(&'a str),
 }
 
@@ -1002,7 +1182,8 @@ fn free_variables<'a>(expr: &'a Expr, names: &mut BTreeSet<(&'a str, Access<'a>)
                 );
             }
             inner.retain(|(name, _)| {
-                !m.pattern.fields.iter().any(|(p, _)| p.key.name == *name)
+                !m.params.iter().any(|p| p.key.name == *name)
+                    && !m.pattern.fields.iter().any(|(p, _)| p.key.name == *name)
                     && !m.pattern.alias.as_ref().is_some_and(|a| a.name == *name)
             });
             names.extend(inner);
@@ -1099,17 +1280,25 @@ fn free_variables<'a>(expr: &'a Expr, names: &mut BTreeSet<(&'a str, Access<'a>)
                 free_variables(v, names)
             }
         }
-        Select(x, key) | Method(x, key, _) if matches!(x.form, Var(_)) => {
+        Select(base, key) => {
+            let mut path = vec![key.name.as_str()];
+            let mut root = base.as_ref();
+            while let Select(next, key) = &root.form {
+                path.push(&key.name);
+                root = next;
+            }
+            if let Var(name) = &root.form {
+                path.reverse();
+                names.insert((name, Access::Field(path, expr.span.start, expr.span.end)));
+            } else {
+                free_variables(root, names);
+            }
+        }
+        Method(x, key, _) if matches!(x.form, Var(_)) => {
             let Var(name) = &x.form else { unreachable!() };
-            let access = match &expr.form {
-                Select(..) => Access::Field(&key.name),
-                _ => Access::Method(&key.name),
-            };
-            names.insert((name, access));
+            names.insert((name, Access::Method(&key.name)));
         }
-        Qualified(_, _, _, x) | Cast(x, _) | Select(x, _) | Method(x, _, _) => {
-            free_variables(x, names)
-        }
+        Qualified(_, _, _, x) | Cast(x, _) | Method(x, _, _) => free_variables(x, names),
         Unit | Int(_) | Float(_) | Bool(_) | String(_) | Path(_) | Import(_) => {}
     }
 }
@@ -1561,6 +1750,8 @@ impl<'a> Checker<'a> {
             for key in keys {
                 want = want.and_then(|ty| match shape(&ty).as_ref() {
                     Type::Record(fs) => fs.get(&key.name).cloned(),
+                    Type::Json => Some(Type::Json),
+                    Type::Attrs(item) => Some(*item.clone()),
                     _ => None,
                 });
             }
@@ -1730,12 +1921,22 @@ impl<'a> Checker<'a> {
                 for item in items {
                     let item_type = match expected {
                         Some(Type::List(t)) => Some(t.as_ref()),
+                        Some(Type::Json) => Some(&Type::Json),
                         _ => None,
                     };
                     let v = self.expr_expected(item, env, item_type)?;
                     ty = Some(match ty {
+                        _ if matches!(item_type, Some(Type::Union(_) | Type::Json)) => {
+                            let want = item_type.unwrap();
+                            expect(want, &v, &item.span)?;
+                            want.clone()
+                        }
                         None => v.ty,
-                        Some(t) => join(&t, &v.ty, &item.span)?,
+                        Some(t) => match join(&t, &v.ty, &item.span) {
+                            Ok(common) => common,
+                            Err(_) if !self.module_stack.is_empty() => Type::union([t, v.ty]),
+                            Err(e) => return Err(e),
+                        },
                     });
                     nix.push(format!("({})", v.nix));
                 }
@@ -1888,7 +2089,10 @@ impl<'a> Checker<'a> {
             Cast(x, a) => {
                 let ty = self.annotation(a)?;
                 let v = self.expr_expected(x, env, Some(&ty))?;
-                if !(matches!(ty, Type::Named(_)) && v.ty == Type::Dyn) {
+                let narrows = matches!(&v.ty, Type::Union(parts) if parts.iter().any(|p| accepts(p, &ty)))
+                    || v.ty == Type::Json && accepts(&Type::Json, &ty);
+                let store_path = ty == Type::Package && matches!(v.ty, Type::Path | Type::String);
+                if !(narrows || store_path || matches!(ty, Type::Named(_)) && v.ty == Type::Dyn) {
                     expect(&ty, &v, &x.span)?;
                 }
                 let code = guard(&v.nix, &ty, &self.label(&e.span, "cast"));
@@ -1900,7 +2104,13 @@ impl<'a> Checker<'a> {
                 let yes = self.expr_expected(a, env, expected)?;
                 let no = self.expr_expected(b, env, expected)?;
                 (
-                    join(&yes.ty, &no.ty, &b.span)?,
+                    if let Some(t @ (Type::Union(_) | Type::Json)) = expected {
+                        expect(t, &yes, &a.span)?;
+                        expect(t, &no, &b.span)?;
+                        t.clone()
+                    } else {
+                        join(&yes.ty, &no.ty, &b.span)?
+                    },
                     format!("(if {} then {} else {})", cond.nix, yes.nix, no.nix),
                 )
             }

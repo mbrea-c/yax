@@ -24,7 +24,11 @@ fn resolve<'a>(expr: &'a Expr, env: &BTreeMap<&'a str, NameRole>, roles: &mut Ro
     match &expr.form {
         Form::Module(m) => {
             let mut local = env.clone();
-            for (p, _) in &m.pattern.fields {
+            for p in m
+                .params
+                .iter()
+                .chain(m.pattern.fields.iter().map(|(p, _)| p))
+            {
                 local.insert(&p.key.name, NameRole::Parameter);
             }
             if let Some(a) = &m.pattern.alias {
@@ -191,14 +195,16 @@ fn category(t: &Token, role: Option<&NameRole>, prev: &str) -> Option<&'static s
             NameRole::Variable => "variable",
             NameRole::Function => "function",
             NameRole::PatternDelimiter
+            | NameRole::FamilyEnd
             | NameRole::StatementEnd
+            | NameRole::ModuleItemStart
             | NameRole::IndexStart
             | NameRole::OptionalDelimiter
             | NameRole::CompactFieldGroup
             | NameRole::FieldSeparator
             | NameRole::FieldGroup => return None,
             NameRole::MethodOperator => "operator",
-            NameRole::Keyword => "keyword",
+            NameRole::FamilyKeyword | NameRole::Keyword => "keyword",
             NameRole::Type => "type",
             NameRole::Variant => "enumMember",
         });
@@ -232,6 +238,7 @@ fn category(t: &Token, role: Option<&NameRole>, prev: &str) -> Option<&'static s
                     | "=="
                     | "!="
                     | "&"
+                    | "|"
                     | "::"
                     | "@"
                     | "?"

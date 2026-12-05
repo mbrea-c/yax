@@ -80,6 +80,10 @@
             yax compile "$TMPDIR/policies.yax"
             cp ${./tests/fixtures/families.yax} "$TMPDIR/families.yax"
             yax compile "$TMPDIR/families.yax"
+            cp ${./tests/fixtures/freeform.yax} "$TMPDIR/freeform.yax"
+            yax compile "$TMPDIR/freeform.yax"
+            cp ${./tests/fixtures/family-args.yax} "$TMPDIR/family-args.yax"
+            yax compile "$TMPDIR/family-args.yax"
             cp ${./tests/fixtures/entrypoints.yax} "$TMPDIR/entrypoints.yax"
             yax compile "$TMPDIR/entrypoints.yax"
             nix --extra-experimental-features 'nix-command flakes' eval --offline --impure --expr '
@@ -92,14 +96,30 @@
                   (import (builtins.getEnv "TMPDIR" + "/families.nix"))
                   { inherit inventory; }
                 ]; }).config.systems;
-                selected = (lib.evalModules { modules = [ (import (builtins.getEnv "TMPDIR" + "/entrypoints.nix")) ]; }).config.systems;
+                freeform = (lib.evalModules {
+                  specialArgs.pkgs = import ${nixpkgs} { system = "${system}"; };
+                  modules = [ (import (builtins.getEnv "TMPDIR" + "/freeform.nix")) ];
+                }).config;
+                separateArgs = (lib.evalModules { modules = [ (import (builtins.getEnv "TMPDIR" + "/family-args.nix")) ]; }).config.homes;
+                selected = (lib.evalModules { modules = [
+                  (import (builtins.getEnv "TMPDIR" + "/entrypoints.nix"))
+                  { systems.nixframe.homes.manuel = { config, lib, ... }: {
+                    options.familyParamsLeaked = lib.mkOption { type = lib.types.bool; };
+                    config.familyParamsLeaked = config._module.args ? host || config._module.args ? user;
+                  }; }
+                ]; }).config.systems;
                 users = { manuel.userName = "manuel"; guest.userName = "guest"; };
                 hosts = fleet {
                   nixframe = { label = "laptop"; inherit users; };
                   minikit = { label = "desktop"; users.manuel.userName = "manuel"; };
                 };
               in assert selected.nixframe.devices == [ "rtl-sdr" ];
+              assert selected.nixframe.systemLabel == "laptop";
               assert selected.nixframe.homes.manuel.radioUser == "manuel";
+              assert !selected.nixframe.homes.manuel.familyParamsLeaked;
+              assert freeform.settings.theme.palette == [ "grey" null { bold = true; } [ 2 ] ];
+              assert freeform.theme.contrast == 1.25 && freeform.enable;
+              assert separateArgs.alice == { native = "module arg"; row = 42; };
               assert selected.nixframe.homes.other.radioUser == "other";
               assert selected.nixframe.homes.guest == { login = "guest"; tools = [ "git" ]; };
               assert !(selected.minikit ? devices);

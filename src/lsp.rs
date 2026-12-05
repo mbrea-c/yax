@@ -112,9 +112,10 @@ impl Documents {
     fn hover(&self, path: &Path, p: &Value) -> Option<Value> {
         let source = self.text.get(path)?;
         let offset = byte_offset(source, p)?;
-        let (span, ty) = Project::type_at(&self.text, path, offset, self.root.as_deref())?;
+        let (span, description) =
+            Project::hover_at(&self.text, path, offset, self.root.as_deref())?;
         Some(
-            json!({"contents":{"kind":"plaintext","value":ty.to_string()},"range":range(source,&span)}),
+            json!({"contents":{"kind":"plaintext","value":description},"range":range(source,&span)}),
         )
     }
 }

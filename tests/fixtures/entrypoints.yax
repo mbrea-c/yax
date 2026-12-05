@@ -1,12 +1,12 @@
 struct User { userName: String, entrypoint: Module }
-struct Host { users: Attrs<User> }
+struct Host { users: Attrs<User>, label: String }
 
 module Radio {
-  contribute Systems {
-    options: { devices: Opt::new(Strings {}) },
-    config: { devices: ["rtl-sdr"] },
+  contribute Systems params(host) {
+    options: { devices: Opt::new(Strings {}), systemLabel: Opt::new(Str {}) },
+    config: { devices: ["rtl-sdr"], systemLabel: host.label },
   }
-  contribute Homes({ user, ... }) {
+  contribute Homes params(user) {
     options: { radioUser: Opt::new(Str {}) },
     config: { radioUser: user.userName },
   }
@@ -21,7 +21,7 @@ module Common {
   config: { tools: ["git"] },
 }
 
-module Guest({ user, ... }) {
+module Guest params(user: User) {
   import modules [Common];
   options: { login: Opt::new(Str {}) },
   config: { login: user.userName },
@@ -45,13 +45,14 @@ module Fleet({ config, ... }) {
   },
   config: {
     inventory.nixframe: Host {
+      label: "laptop",
       users: {
         manuel: User { userName: "manuel", entrypoint: Personal },
         other: User { userName: "other", entrypoint: Personal },
         guest: User { userName: "guest", entrypoint: Guest },
       },
     },
-    inventory.minikit: Host { users: { guest: User { userName: "guest", entrypoint: Guest } } },
+    inventory.minikit: Host { label: "desktop", users: { guest: User { userName: "guest", entrypoint: Guest } } },
   },
 }
 Fleet

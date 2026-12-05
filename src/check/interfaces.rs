@@ -215,7 +215,8 @@ fn inferred_receiver(method: &Method, fields: &Types) -> Type {
     for (_, access) in uses.into_iter().filter(|(name, _)| *name == "self") {
         match access {
             Access::Value => return Type::OpenRecord(fields.clone()),
-            Access::Field(name) => {
+            Access::Field(path, ..) => {
+                let name = path[0];
                 if let Some(ty) = fields.get(name) {
                     required.insert(name.to_owned(), ty.clone());
                 }

@@ -233,6 +233,78 @@ Root"#;
 }
 
 #[test]
+fn formatter_places_each_family_clause_on_its_own_line() {
+    let w = Workspace::new();
+    let source = "module Fleet { family Systems params(host: Host) for (key, host) in config.for at systems[key] using args => eval(args);
+family Homes within Systems params(user: User) for (login, user) in host.using # per account
+at homes[login] entrypoint let chosen = user.entrypoint; in chosen; config: { at: true }, } Fleet";
+    let expected = "module Fleet {
+  family Systems
+    params(host: Host)
+    for (key, host) in config.for
+    at systems[key]
+    using args => eval(args);
+
+  family Homes within Systems
+    params(user: User)
+    for (login, user) in host.using # per account
+    at homes[login]
+    entrypoint let
+      chosen = user.entrypoint;
+    in chosen;
+
+  config: { at: true },
+}
+
+Fleet
+";
+    let fmt =
+        |src: &str, width: &str| ok(w.stdin(&["fmt", "--max-width", width, "-"], src.as_bytes()));
+    assert_eq!(fmt(source, "120"), expected);
+    assert_eq!(fmt(expected, "120"), expected);
+
+    let narrow = fmt(source, "28");
+    assert!(narrow.contains("    for (key, host)\n      in config.for"));
+    assert!(narrow.lines().all(|line| line.len() <= 28), "{narrow}");
+    assert_eq!(fmt(&narrow, "28"), narrow);
+}
+
+#[test]
+fn formatter_separates_module_items_and_keeps_comments_with_their_item() {
+    let w = Workspace::new();
+    let source = r#"module Root { import modules [First]; # imported
+# Generated modules
+discover modules from ./features; contribute Homes { home.stateVersion: "24.05" }, options: { one: 1, two: 2 }, config: { nested: module { x: 1, y: 2 } }, } Root"#;
+    let expected = r#"module Root {
+  import modules [First]; # imported
+
+  # Generated modules
+  discover modules from ./features;
+
+  contribute Homes { home.stateVersion: "24.05" }
+
+  options: {
+    one: 1,
+    two: 2,
+  },
+
+  config: {
+    nested: module {
+      x: 1,
+
+      y: 2,
+    },
+  },
+}
+
+Root
+"#;
+    for input in [source, expected] {
+        assert_eq!(ok(w.stdin(&["fmt", "-"], input.as_bytes())), expected);
+    }
+}
+
+#[test]
 fn family_contexts_are_checked_before_any_inventory_is_known() {
     let w = Workspace::new();
     let src = include_str!("fixtures/families.yax");
@@ -250,6 +322,26 @@ fn family_contexts_are_checked_before_any_inventory_is_known() {
             "homes.<Homes>: unknown field programs",
         ),
         ("user.userName", "user.typo", "unknown field typo"),
+        (
+            "params(host, user)",
+            "params(host, user, missing)",
+            "family parameter missing is unavailable",
+        ),
+        (
+            "params(host, user)",
+            "params(host, user, user)",
+            "duplicate parameter user",
+        ),
+        (
+            "({ config, ... }) params(host, user)",
+            "({ user, config, ... }) params(host)",
+            "module argument user is absent",
+        ),
+        (
+            "({ config, ... }) params(host, user)",
+            "({ user, config, ... }) params(host, user)",
+            "duplicate parameter user",
+        ),
         ("host.label", "host.missing", "unknown field missing"),
         (
             "at homes[login]",
@@ -284,6 +376,18 @@ fn family_contexts_are_checked_before_any_inventory_is_known() {
 }
 
 #[test]
+fn family_params_and_native_module_args_can_have_the_same_name() {
+    let w = Workspace::new();
+    let source = include_str!("fixtures/family-args.yax");
+    w.write("rows.yax", source);
+    ok(w.cli(&["check", "rows.yax", "--module", "Root"]));
+    w.write("rows.yax", &source.replace("row: user", "row: \"bad\""));
+    fails(w.cli(&["check", "rows.yax"]), "expects Int");
+    w.write("rows.yax", &source.replace("native: user", "native: 42"));
+    fails(w.cli(&["check", "rows.yax"]), "expects String");
+}
+
+#[test]
 fn module_valued_entrypoints_check_each_selected_graph() {
     let w = Workspace::new();
     let source = include_str!("fixtures/entrypoints.yax");
@@ -304,6 +408,32 @@ fn module_valued_entrypoints_check_each_selected_graph() {
 
     // Guest is also imported by Personal. A declaration provided by Radio in
     // Personal cannot make a write in the independently selected Guest valid.
+    fails(
+        check(&source.replace("params(user: User)", "params(user)")),
+        "declare the type",
+    );
+    fails(
+        check(&source.replace(
+            "module Guest params(user: User)",
+            "module Guest params(user: User, rack: String)",
+        )),
+        "family parameter rack is unavailable",
+    );
+    fails(
+        check(&source.replace(
+            "module Guest params(user: User)",
+            "module Guest params(user: User, host: String)",
+        )),
+        "family parameter host expects String",
+    );
+    fails(
+        check(&source.replace(
+            "homes: Opt::new(AttrsOfSubmodules {})",
+            "homes: Opt::new(AttrsOfSubmodules { modules: [Personal] })",
+        )),
+        "base module requires family parameter user",
+    );
+
     let invalid_guest = source.replace(
         "config: { login: user.userName }",
         "config: { login: user.userName, radioUser: user.userName }",
@@ -346,8 +476,16 @@ fn module_valued_entrypoints_check_each_selected_graph() {
         "cannot determine every module",
     );
 
+    fails(
+        check(&source.replace(
+            "contribute Systems params(host)",
+            "contribute Systems params(host, user)",
+        )),
+        "family parameter user is unavailable",
+    );
+
     let captured = source
-        .replace("module Radio {", "module Radio({ user, ... }) {")
+        .replace("module Radio {", "module Radio params(user: User) {")
         .replace("devices: [\"rtl-sdr\"]", "devices: [user.userName]");
     fails(check(&captured), "captures user");
     let shared = source.replace(
@@ -393,14 +531,17 @@ fn foreign_keyed_destinations_come_from_the_evaluators_imports() {
         _type = "option";
         type = { name = "attrsOf"; nestedTypes.elemType = rec {
           name = "submodule"; getSubModules = []; substSubModules = _: { inherit getSubOptions; };
-          getSubOptions = _: { enabled = { _type = "option"; type.name = "bool"; }; };
+          getSubOptions = _: {
+            enabled = { _type = "option"; type.name = "bool"; };
+            _module.specialArgs.value = { osClass = throw "only inspect argument names"; };
+          };
         }; };
       };
     }"#,
     );
     let src = r#"
     module Bind { contribute Systems { import modules [./accounts.nix]; } }
-    module Feature { contribute Homes { enabled: true } }
+    module Feature { contribute Homes({ osClass, ... }) params(user) { enabled: user == osClass } }
     module Root {
       import modules [Bind, Feature];
       family Systems params(host: String) for (key, host) in {} at systems[key] using import ./eval.nix;
@@ -415,11 +556,229 @@ fn foreign_keyed_destinations_come_from_the_evaluators_imports() {
         w.cli(&["check", "root.yax"]),
         "declared keyed submodule option at systems.<Systems>.accounts",
     );
-    w.write("root.yax", &src.replace("enabled: true", "enabled: 25"));
+    w.write("root.yax", &src.replace("osClass", "missingArg"));
+    fails(
+        w.cli(&["check", "root.yax"]),
+        "module argument missingArg is absent",
+    );
+    w.write("root.yax", &src.replace("user == osClass", "25"));
     fails(
         w.cli(&["check", "root.yax"]),
         "accounts.<Homes>.enabled expects Bool",
     );
+}
+
+#[test]
+fn checked_evaluators_inspect_selected_packages_refinements_and_nested_unions() {
+    let w = Workspace::new();
+    // This evaluator has a private package overlay and an unrelated throwing
+    // attribute. The checker must use its actual module arguments lazily.
+    w.write("editor.nix", r#"{ modules, platform }:
+      let
+        pkgs = { custom = { type = "derivation"; }; lib = {}; label = "text"; unused = throw "unrelated package"; };
+        option = type: { _type = "option"; inherit type; };
+        str = { name = "str"; check = builtins.isString; };
+        bool = { name = "bool"; check = builtins.isBool; };
+        either = l: r: { name = "either"; nestedTypes = { left = l; right = r; }; check = x: l.check x || r.check x; };
+        dict = t: { name = "attrsOf"; nestedTypes.elemType = t; check = builtins.isAttrs; };
+        list = t: { name = "listOf"; nestedTypes.elemType = t; check = builtins.isList; };
+        package = { name = "package"; check = v: (v.type or "") == "derivation"; };
+        lib = { mkOption = o: o // { _type = "option"; }; types = { inherit package; raw.name = "raw"; }; };
+        extra = builtins.foldl' (a: m: a // ((m { inherit lib pkgs; }).options or {})) {} modules;
+      in assert platform == "test"; { options = extra // {
+        enabled = option bool; packages = option (list package);
+        hostname = option { name = "strMatching"; check = s: builtins.match "[a-z]+" s != null; };
+        settings = option (either (dict (either str bool)) (list str));
+        uniform = option (either (dict str) (dict bool));
+      }; }"#);
+    let src = r#"module Editor({ pkgs, ... }) {
+        enabled: true, packages: [pkgs.custom], hostname: "laptop",
+        settings: { name: "laptop", show: true }, uniform: { a: true, b: true },
+    }
+    evalModulesWith(import ./editor.nix, { modules: [Editor], platform: "test" })"#;
+    for (from, to, error) in [
+        (
+            "pkgs.custom",
+            "pkgs.typo",
+            "unknown package attribute pkgs.typo",
+        ),
+        ("pkgs.custom", "pkgs.lib", "expects List<Package>"),
+        ("pkgs.custom", "pkgs.label", "expects List<Package>"),
+        (
+            "[pkgs.custom]",
+            r#"["bad", pkgs.custom]"#,
+            "rejects literal",
+        ),
+        (
+            "modules: [Editor]",
+            "modules: [{ typo: true }]",
+            "use a native module",
+        ),
+        (
+            "enabled: true",
+            "missing: true",
+            "no option declaration for missing",
+        ),
+        ("enabled: true", "enabled: 42", "expects Bool, found Int"),
+        (
+            "hostname: \"laptop\"",
+            "hostname: \"bad name\"",
+            "rejects literal",
+        ),
+        (
+            "hostname: \"laptop\"",
+            "hostname: 42",
+            "expects String, found Int",
+        ),
+        (
+            "show: true",
+            "show: 42",
+            "settings.show expects String | Bool",
+        ),
+        ("b: true", "b: \"x\"", "do not fit a single alternative"),
+        (
+            "modules: [Editor]",
+            "extra: [Editor]",
+            "needs a modules field",
+        ),
+    ] {
+        w.write("root.yax", &src.replace(from, to));
+        fails(w.cli(&["check", "root.yax"]), error);
+    }
+    w.write("root.yax", src);
+    ok(w.cli(&["check", "root.yax"]));
+    w.write(
+        "root.yax",
+        &src.replace(
+            "[pkgs.custom]",
+            "(pkgs => [pkgs.shadow])({ shadow: pkgs.custom })",
+        ),
+    );
+    ok(w.cli(&["check", "root.yax"]));
+}
+
+#[test]
+fn native_modules_check_json_and_freeform_fields_across_imports() {
+    let w = Workspace::new();
+    let src = include_str!("fixtures/freeform.yax");
+    w.write("root.yax", src);
+    ok(w.cli(&["compile", "root.yax"]));
+    for (from, to, error) in [
+        ("enable: true", "enable: 42", "enable expects Bool"),
+        (
+            "theme.contrast: 1.25",
+            "theme.contrast: x => x",
+            "expects Json",
+        ),
+        ("[2]", "[x => x]", "settings.theme.palette expects Json"),
+        (
+            "enable: true",
+            "enable.typo: true",
+            "cannot define enable.typo",
+        ),
+    ] {
+        w.write("root.yax", &src.replace(from, to));
+        fails(w.cli(&["check", "root.yax", "--module", "Root"]), error);
+    }
+    w.write(
+        "explicit.yax",
+        r#"{ mixed: [1, true, [null, "ok"]] } as Json"#,
+    );
+    ok(w.cli(&["compile", "explicit.yax"]));
+    assert_eq!(
+        w.eval("import ./explicit.nix"),
+        json!({"mixed":[1,true,[null,"ok"]]})
+    );
+    w.write("api.yax", "v: Json => v");
+    ok(w.cli(&["compile", "api.yax"]));
+    assert_eq!(
+        w.eval("(import ./api.nix) { a = [ 2 true null ]; }"),
+        json!({"a":[2,true,null]})
+    );
+    fails(
+        w.nix("(import ./api.nix) { a = [ (x: x) ]; }"),
+        "expected Json",
+    );
+}
+
+#[test]
+fn freeform_submodules_keep_declared_namespaces_and_recursive_contracts() {
+    let w = Workspace::new();
+    w.write("eval.nix", r#"_: let
+      option = type: { _type = "option"; inherit type; };
+      bool = { name = "bool"; check = builtins.isBool; };
+      str = { name = "str"; check = builtins.isString; };
+      attrs = t: { name = "attrsOf"; nestedTypes.elemType = t; check = builtins.isAttrs; };
+      list = t: { name = "listOf"; nestedTypes.elemType = t; check = builtins.isList; };
+      either = a: b: { name = "either"; nestedTypes = { left=a; right=b; }; check = x: a.check x || b.check x; };
+      tree = either bool (either (attrs tree) (list tree));
+      sub = options: rec { name = "submodule"; getSubModules = []; substSubModules = _: { inherit getSubOptions; }; getSubOptions = _: options; };
+    in { options = {
+      settings = option (sub { _module.freeformType.value = attrs tree; nested.enabled = option bool; title = option str; });
+      strict = option (sub { title = option str; });
+      items = option (sub { _module.freeformType.value = attrs (sub { title = option str; }); });
+      strings = option (sub { _module.freeformType.value = attrs str; });
+      deepStrings = option (list (list (list (list str))));
+      answer = option str;
+    }; }"#);
+    let src = r#"module Editor({ config, ... }) {
+      settings.title: "hello",
+      settings.nested.enabled: true,
+      settings.table.a.b.c: [{ d: [true] }],
+      items.arbitrary.title: "ok",
+      answer: config.strings.anyName,
+    }
+    evalModulesWith(import ./eval.nix, { modules: [Editor] })"#;
+    w.write("root.yax", src);
+    ok(w.cli(&["check", "root.yax"]));
+    for (from, to, error) in [
+        ("[true]", "[42]", "settings.table.a.b.c"),
+        (
+            "settings.title: \"hello\"",
+            "settings.title: true",
+            "expects String",
+        ),
+        (
+            "nested.enabled: true",
+            "nested.typo: true",
+            "no option declaration",
+        ),
+        (
+            "settings.table.a.b.c",
+            "strict.table.a.b.c",
+            "no option declaration",
+        ),
+        ("arbitrary.title", "arbitrary.typo", "no option declaration"),
+    ] {
+        w.write("root.yax", &src.replace(from, to));
+        fails(w.cli(&["check", "root.yax"]), error);
+    }
+    w.write(
+        "root.yax",
+        r#"module Schema { options: { source: Opt::new(Value<List<List<List<Int>>>> {}) } }
+      module Case({ config, ... }) {
+        import modules [Schema];
+        settings.fromSource: config.source,
+      }
+      evalModulesWith(import ./eval.nix, { modules: [Case] })"#,
+    );
+    fails(w.cli(&["check", "root.yax"]), "settings.fromSource");
+    w.write(
+        "root.yax",
+        &src.replace(
+            "settings.table.a.b.c: [{ d: [true] }]",
+            "settings.table: config.deepStrings",
+        ),
+    );
+    fails(w.cli(&["check", "root.yax"]), "settings.table");
+    w.write(
+        "root.yax",
+        &src.replace(
+            "settings.nested.enabled: true",
+            "settings.nested.enabled: config.strings.anyName",
+        ),
+    );
+    fails(w.cli(&["check", "root.yax"]), "expects Bool, found String");
 }
 
 #[test]

@@ -14,7 +14,7 @@ module Tyrian {
 }
 
 module Zathura {
-  contribute Homes({ config, host, user, ... }) {
+  contribute Homes({ config, ... }) params(host, user) {
     options: { result: Opt::new(Str {}) },
     config: {
       programs.tyrian.enable: true,

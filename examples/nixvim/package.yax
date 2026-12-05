@@ -1,0 +1,29 @@
+module Editor {
+  colorschemes.gruvbox.enable: true,
+
+  opts.number: true,
+}
+
+{
+  package.name: "checked-editor",
+  inputs.nixpkgs: {
+    kind: "flake",
+    url: "github:nixos/nixpkgs/nixos-unstable",
+  },
+  inputs.nixvim: {
+    kind: "flake",
+    url: "github:nix-community/nixvim",
+  },
+  outputs: inputs => let
+    editor = evalModulesWith(
+      inputs.nixvim.lib.evalNixvim,
+      {
+        system: "x86_64-linux",
+        modules: [Editor, module { nixpkgs.pkgs: inputs.nixpkgs.legacyPackages.x86_64-linux }],
+      }
+    ).config.build.package as Package;
+  in {
+    packages.x86_64-linux.default: editor,
+    homeModules.editor: module { home.packages: [editor] },
+  },
+}

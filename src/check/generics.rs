@@ -131,7 +131,7 @@ fn free(ty: &Type, names: &mut BTreeSet<String>) {
                 free(t, names)
             }
         }
-        Type::Applied(_, args) | Type::Recursive(_, args) => {
+        Type::Union(args) | Type::Applied(_, args) | Type::Recursive(_, args) => {
             for t in args {
                 free(t, names)
             }
@@ -205,6 +205,7 @@ fn replace(ty: &Type, vars: &Types, template: Option<&Type>) -> Type {
             }
         }
         Type::Contract(id, t) => Type::Contract(id.clone(), Box::new(sub(t))),
+        Type::Union(parts) => Type::union(parts.iter().map(sub)),
         Type::Intersection(parts, b) => {
             Type::Intersection(parts.iter().map(sub).collect(), Box::new(sub(b)))
         }
@@ -310,6 +311,32 @@ fn infer_inner(
 ) -> Result<()> {
     let mut nested = |a: &Type, b: &Type| infer_inner(a, b, params, vars, span, seen);
     match (want, got) {
+        (Type::Union(parts), actual) => {
+            // Concrete arms supply no evidence for T. Infer through a generic
+            // arm only when the argument singles it out.
+            let actuals = if let Type::Union(xs) = actual {
+                xs.as_slice()
+            } else {
+                std::slice::from_ref(actual)
+            };
+            for actual in actuals {
+                if parts.iter().any(|p| satisfies(p, actual)) {
+                    continue;
+                }
+                let mut candidates = Vec::new();
+                for p in parts {
+                    let mut candidate = vars.clone();
+                    if infer_inner(p, actual, params, &mut candidate, span, seen).is_ok()
+                        && accepts(&substitute(p, &candidate), actual)
+                    {
+                        candidates.push(candidate);
+                    }
+                }
+                if let [only] = candidates.as_slice() {
+                    vars.clone_from(only);
+                }
+            }
+        }
         (Type::Bound(p, bound), actual) if params.contains(p) => {
             if !accepts(bound, actual) {
                 return Err(Error::at(

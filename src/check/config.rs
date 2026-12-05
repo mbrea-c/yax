@@ -93,6 +93,40 @@ impl Policy {
     }
 }
 
+// A list can contain both literal and computed elements. Only send the
+// literals to the schema evaluator, with their position inside the option.
+#[derive(Clone, serde::Serialize)]
+pub(crate) struct StringLiteral {
+    pub steps: Vec<serde_json::Value>,
+    pub value: String,
+    #[serde(skip)]
+    pub span: Span,
+}
+fn string_literals(expr: &Expr, steps: &mut Vec<serde_json::Value>, out: &mut Vec<StringLiteral>) {
+    match &expr.form {
+        Form::String(s) => out.push(StringLiteral {
+            steps: steps.clone(),
+            value: s.clone(),
+            span: expr.span.clone(),
+        }),
+        Form::List(xs) => {
+            for (i, x) in xs.iter().enumerate() {
+                steps.push(i.into());
+                string_literals(x, steps, out);
+                steps.pop();
+            }
+        }
+        Form::Record(r) if r.constructor.is_none() && r.methods.is_empty() => {
+            for (keys, x) in &r.fields {
+                let len = steps.len();
+                steps.extend(keys.iter().map(|k| k.name.clone().into()));
+                string_literals(x, steps, out);
+                steps.truncate(len);
+            }
+        }
+        _ => {}
+    }
+}
 #[derive(Clone)]
 pub(crate) struct Write {
     pub selection: Selection,
@@ -102,6 +136,7 @@ pub(crate) struct Write {
     pub ty: Type,
     pub module: Option<Node>,
     pub config_read: Option<OptionPath>,
+    pub literals: Vec<StringLiteral>,
 }
 #[derive(Clone, Default)]
 pub(crate) struct Destination {
@@ -111,6 +146,8 @@ pub(crate) struct Destination {
 
 #[derive(Clone, Default)]
 pub(crate) struct Facts {
+    pub freeform: Option<Type>,
+    pub span: Span,
     pub defaults: Vec<(OptionPath, Selection)>,
     pub families: BTreeMap<String, FamilyFacts>,
     pub contributions: Vec<(AttributeKey, Node)>,
@@ -124,6 +161,9 @@ pub(crate) struct Facts {
     pub identity: Option<(PathBuf, String)>,
     pub composes: bool,
     pub requested: BTreeSet<String>,
+    pub params: BTreeSet<String>,
+    pub key_spans: BTreeMap<OptionPath, Span>,
+    pub package_paths: BTreeMap<OptionPath, Span>,
     pub contract: Option<Types>,
     pub import_args: BTreeMap<String, Span>,
     pub imports: Vec<(Option<Node>, Span)>,
@@ -138,15 +178,17 @@ pub(crate) struct FamilyFacts {
     pub entrypoint: Option<(Selection, Span)>,
     pub parent: Option<String>,
     pub path: OptionPath,
-    pub args: Types,
+    pub params: Types,
     pub span: Span,
     pub evaluator: Option<String>,
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct Specialization {
+    pub params: Option<Types>,
     pub args: Option<Types>,
     pub config: Option<Type>,
+    pub pkgs: Option<Type>,
 }
 
 pub(super) fn module_value_type(
@@ -290,8 +332,13 @@ impl Checker<'_> {
         let parent = self.module_stack.last().copied();
         self.module_stack.push(start);
         let mut facts = Facts {
+            span: m.span.clone(),
             parent,
-            composes: m.options.is_some() || !m.imports.is_empty() || !m.discoveries.is_empty(),
+            composes: m.freeform.is_some()
+                || m.options.is_some()
+                || !m.imports.is_empty()
+                || !m.discoveries.is_empty(),
+            params: m.params.iter().map(|p| p.key.name.clone()).collect(),
             requested: m
                 .pattern
                 .fields
@@ -309,7 +356,46 @@ impl Checker<'_> {
             .contract
             .as_ref()
             .or_else(|| specialization.and_then(|s| s.args.as_ref()));
-        let mut local = env.clone();
+        let mut param_env = env.clone();
+        let mut param_bindings = String::new();
+        for p in &m.params {
+            let key = &p.key;
+            let supplied = specialization
+                .and_then(|s| s.params.as_ref())
+                .map(|row| {
+                    row.get(&key.name).ok_or_else(|| {
+                        Error::at(
+                            key.span.clone(),
+                            format!(
+                                "family parameter {} is unavailable at this destination",
+                                key.name
+                            ),
+                        )
+                    })
+                })
+                .transpose()?;
+            let ty = match &p.annotation {
+                Some(a) => self.annotation(a)?,
+                None => supplied.cloned().unwrap_or(Type::Dyn),
+            };
+            if let Some(actual) = supplied
+                && !satisfies(&ty, actual)
+            {
+                return Err(Error::at(
+                    key.span.clone(),
+                    format!("family parameter {} expects {ty}, found {actual}", key.name),
+                ));
+            }
+            (self.report_type)(&key.span, &ty);
+            let value = guard(
+                &format!("yaxParams.{}", quote(&key.name)),
+                &ty,
+                &self.label(&key.span, &key.name),
+            );
+            param_bindings.push_str(&format!("yax_{} = {value}; ", key.name));
+            param_env.insert(key.name.clone(), ty);
+        }
+        let mut local = param_env.clone();
         let mut pattern = m.pattern.clone();
         for (param, _) in &mut pattern.fields {
             let key = &param.key;
@@ -336,6 +422,12 @@ impl Checker<'_> {
             {
                 ty = config.clone();
             }
+            if key.name == "pkgs"
+                && ty == Type::Dyn
+                && let Some(pkgs) = specialization.and_then(|s| s.pkgs.as_ref())
+            {
+                ty = pkgs.clone();
+            }
             local.insert(key.name.clone(), ty.clone());
             param.annotation = Some(Annotation {
                 span: key.span.clone(),
@@ -346,8 +438,6 @@ impl Checker<'_> {
             local.insert(a.name.clone(), Type::Dyn);
         }
         let mut imports = Vec::new();
-        let mut native_imports = Vec::new();
-        let mut foreign_imports = Vec::new();
         for expr in &m.imports {
             let mut free = BTreeSet::new();
             // A module literal is already selected. Its body is evaluated later.
@@ -358,9 +448,11 @@ impl Checker<'_> {
                 if pattern.fields.iter().any(|(p, _)| p.key.name == name) {
                     facts.import_args.insert(name.to_owned(), expr.span.clone());
                 } else if pattern.alias.as_ref().is_some_and(|a| a.name == name)
-                    && let Access::Field(key) = access
+                    && let Access::Field(key, ..) = access
                 {
-                    facts.import_args.insert(key.to_owned(), expr.span.clone());
+                    facts
+                        .import_args
+                        .insert(key[0].to_owned(), expr.span.clone());
                 }
             }
             if facts.import_args.contains_key("config") {
@@ -383,13 +475,12 @@ impl Checker<'_> {
                     families::schema_expression(expr, self.path),
                 ));
             }
-            if target.is_some() {
-                native_imports.push(format!("({})", value.nix));
-            } else {
-                foreign_imports.push(format!("({})", value.nix));
-            }
+            imports.push(format!(
+                "{{ native = {}; value = {}; }}",
+                target.is_some(),
+                value.nix
+            ));
             facts.imports.push((target, expr.span.clone()));
-            imports.push(format!("({})", value.nix));
         }
         for (dir, span) in &m.discoveries {
             let root = self
@@ -410,9 +501,10 @@ impl Checker<'_> {
                         facts
                             .imports
                             .push((Some((path.clone(), decl.span.start)), span.clone()));
-                        let value = format!("({})", self.reference(&path, n));
-                        native_imports.push(value.clone());
-                        imports.push(value);
+                        imports.push(format!(
+                            "{{ native = true; value = {}; }}",
+                            self.reference(&path, n)
+                        ));
                     }
                 }
             }
@@ -420,6 +512,23 @@ impl Checker<'_> {
         let mut whole = "yaxArgs".to_owned();
         while pattern.fields.iter().any(|(p, _)| p.key.name == whole) {
             whole.push('\'');
+        }
+        let mut freeform = String::new();
+        if let Some(expr) = &m.freeform {
+            let raw = self.expr(expr, &local)?;
+            let ty = families::nix_option_type(expr, &facts.requested, true);
+            facts.freeform = Some(match ty {
+                Some(Type::Attrs(item)) => *item,
+                Some(Type::Json) => Type::Json,
+                Some(Type::Dyn) => Type::Dyn,
+                _ => {
+                    return Err(Error::at(
+                        expr.span.clone(),
+                        "freeformType requires an attribute-set option type, such as lib.types.attrsOf(lib.types.str)",
+                    ));
+                }
+            });
+            freeform = format!("freeformType = {}; ", raw.nix);
         }
         let mut options = match &m.options {
             Some(expr) => {
@@ -429,6 +538,18 @@ impl Checker<'_> {
         };
         // Lower config once with ordinary lexical scope. The module system owns merge and evaluation.
         let config = self.expr(&m.config, &local)?;
+        if facts.requested.contains("pkgs") {
+            let mut uses = BTreeSet::new();
+            free_variables(&m.config, &mut uses);
+            for (name, access) in uses {
+                if let ("pkgs", Access::Field(path, start, end)) = (name, access) {
+                    facts
+                        .package_paths
+                        .entry(path.into_iter().map(str::to_owned).collect())
+                        .or_insert(start..end);
+                }
+            }
+        }
         self.module_writes(&m.config, &[], &mut facts, &BTreeMap::new())?;
         families::schema_config(
             &m.config,
@@ -438,7 +559,12 @@ impl Checker<'_> {
         );
         let mut config = config.nix;
         let mut slots = String::new();
+        let mut adapter = String::new();
         if !m.families.is_empty() || !m.contributions.is_empty() {
+            adapter = format!(
+                "yaxProject = ({}); ",
+                include_str!("config/project-module.nix")
+            );
             (options, config, slots) =
                 self.compile_families(m, &local, &mut facts, &whole, options, config)?;
         }
@@ -466,7 +592,8 @@ impl Checker<'_> {
         });
         // The projection adapter asks a native module for its import edges and
         // family contributions. Normal Nix callers retain the original formals.
-        let ordinary = format!("definition // {{ imports = [ {} ]; }}", imports.join(" "));
+        let imports = imports.join(" ");
+        let ordinary = "definition // { imports = builtins.map (edge: edge.value) edges; }";
         let closed_check = if pattern.open {
             String::new()
         } else {
@@ -486,16 +613,22 @@ impl Checker<'_> {
             form: Form::Native(
                 Type::Dyn,
                 format!(
-                    "let definition = {{ {key}options = {options}; config = {config}; }}; yaxSlots = {{ {slots} }}; in if {whole} ? \"yax/families\" then definition // {{ native = [ {} ]; foreign = [ {} ]; slots = yaxSlots; }} else {closed_check}{ordinary}",
-                    native_imports.join(" "),
-                    foreign_imports.join(" ")
+                    "let {adapter}definition = {{ {key}{freeform}options = {options}; config = {config}; }}; yaxSlots = {{ {slots} }}; edges = [ {imports} ]; in if {whole} ? \"yax/families\" then definition // {{ inherit edges; slots = yaxSlots; }} else {closed_check}{ordinary}"
                 ),
             ),
         };
         self.module_stack.pop();
-        facts.reads = self.config_reads.pop().unwrap();
+        let reads = self.config_reads.pop().unwrap();
+        if !facts.params.contains("config") {
+            facts.reads = reads;
+        }
         self.facts.insert(start, facts);
-        let (_, nix) = self.pattern_lambda(&pattern, &body, env, None)?;
+        let (_, mut nix) = self.pattern_lambda(&pattern, &body, &param_env, None)?;
+        if !param_bindings.is_empty() {
+            nix = format!(
+                "{{ _type = \"yax-family-module\"; __yaxBind = yaxParams: let {param_bindings}in {nix}; }}"
+            );
+        }
         Ok((module_value_type(self.context, self.path, start, name), nix))
     }
     fn module_options(
@@ -627,7 +760,7 @@ impl Checker<'_> {
             ));
         }
         if facts.requested.contains("lib")
-            && let Some(ty) = families::declared_type(expr)
+            && let Some(ty) = families::declared_type(expr, &facts.requested)
         {
             facts.typed_options.insert(prefix.to_vec(), ty);
         }
@@ -667,6 +800,9 @@ impl Checker<'_> {
             for (keys, value) in &record.fields {
                 let mut next = path.to_vec();
                 next.extend(keys.iter().map(|k| k.name.clone()));
+                facts
+                    .key_spans
+                    .insert(next.clone(), keys.last().unwrap().span.clone());
                 self.module_writes(value, &next, facts, bindings)?;
             }
             return Ok(());
@@ -750,6 +886,8 @@ impl Checker<'_> {
                 continue;
             }
             let module = self.module_node(&ty);
+            let mut literals = Vec::new();
+            string_literals(expr, &mut Vec::new(), &mut literals);
             facts.writes.push(Write {
                 selection,
                 origin: path.clone(),
@@ -758,6 +896,7 @@ impl Checker<'_> {
                 ty,
                 module,
                 config_read: read,
+                literals,
             });
         }
         Ok(())

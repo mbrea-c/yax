@@ -192,6 +192,10 @@ impl Documents {
                 items.insert(b.name.to_owned(), (b.kind, String::new()));
             }
             if !is_type {
+                items.entry("evalModulesWith".into()).or_insert((
+                    FUNCTION,
+                    "Check and evaluate a module list with a locked evaluator".into(),
+                ));
                 for name in
                     file.interfaces
                         .keys()

@@ -136,7 +136,11 @@ impl<'a> Index<'a> {
         self.nodes.push(e);
         match &e.form {
             Module(m) => {
-                for (p, _) in &m.pattern.fields {
+                for p in m
+                    .params
+                    .iter()
+                    .chain(m.pattern.fields.iter().map(|(p, _)| p))
+                {
                     self.param(&p.key, &e.span);
                 }
                 if let Some(a) = &m.pattern.alias {

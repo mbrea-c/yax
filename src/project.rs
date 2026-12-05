@@ -73,6 +73,7 @@ pub struct Project<'a> {
     module_contexts: BTreeMap<PathBuf, crate::modules::Context>,
     module_roots: BTreeSet<crate::check::config::Node>,
     pending_modules: BTreeSet<crate::check::config::Node>,
+    hover_patterns: BTreeMap<(PathBuf, usize, usize), BTreeSet<String>>,
     relocated: BTreeMap<PathBuf, PathBuf>,
 }
 
@@ -92,6 +93,7 @@ impl<'a> Project<'a> {
             module_contexts: Default::default(),
             module_roots: Default::default(),
             pending_modules: Default::default(),
+            hover_patterns: Default::default(),
             relocated: Default::default(),
         }
     }
@@ -137,15 +139,15 @@ impl<'a> Project<'a> {
         self.load_with_types(path, output, &mut |_, _| {})
     }
 
-    pub fn type_at(
+    pub fn hover_at(
         buffers: &'a Buffers,
         path: &Path,
         offset: usize,
         workspace: Option<&Path>,
-    ) -> Option<(Span, Type)> {
+    ) -> Option<(Span, String)> {
         let mut target: Option<(Span, Type)> = None;
-        Self::in_workspace(buffers, path, workspace)
-            .ok()?
+        let mut project = Self::in_workspace(buffers, path, workspace).ok()?;
+        project
             .load_with_types(path, &path.with_extension("nix"), &mut |span, ty| {
                 if span.contains(&offset)
                     && target
@@ -156,7 +158,17 @@ impl<'a> Project<'a> {
                 }
             })
             .ok()?;
-        target
+        let (span, ty) = target?;
+        let mut description = ty.to_string();
+        if let Some(patterns) = project
+            .hover_patterns
+            .get(&(path.to_owned(), span.start, span.end))
+        {
+            for pattern in patterns {
+                description.push_str(&format!("\nNix option pattern: {pattern}"));
+            }
+        }
+        Some((span, description))
     }
 
     // A partially typed selection can fail after its receiver has already been checked.

@@ -1,6 +1,7 @@
 pub module pkg::features::Tyrian {
   contribute Homes({ lib, ... }) {
     options: { programs.tyrian.enable: lib.mkEnableOption("Tyrian palette management") },
+
     config: { programs.tyrian.enable: true },
   }
 }

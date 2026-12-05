@@ -261,6 +261,67 @@ fn native_input_hover_and_diagnostics_follow_unsaved_provider_signatures() {
 }
 
 #[test]
+fn hover_distinguishes_inventory_and_native_arguments_with_the_same_name() {
+    let w = Workspace::new();
+    let source = include_str!("../fixtures/family-args.yax");
+    let uri = Url::from_file_path(w.0.join("family.yax")).unwrap();
+    let mut messages = vec![json!({"id":0,"method":"initialize"}), open(&uri, source)];
+    for (id, line) in [
+        "contribute Homes({ user",
+        "native: user",
+        "contribute Homes params(user)",
+        "row: user",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (index, text) = source
+            .lines()
+            .enumerate()
+            .find(|(_, s)| s.contains(line))
+            .unwrap();
+        messages.push(json!({"id":id+1,"method":"textDocument/hover","params":{
+            "textDocument":{"uri":uri.as_str()},"position":{"line":index,"character":text.find("user").unwrap()}}}));
+    }
+    messages.extend(shutdown());
+    let frames = session(&w, messages);
+    for (id, expected) in [(1, "String"), (2, "String"), (3, "Int"), (4, "Int")] {
+        assert_eq!(
+            response(&frames, id)["result"]["contents"]["value"],
+            expected
+        );
+    }
+}
+
+#[test]
+fn hover_shows_the_evaluators_string_predicate_on_the_option_key() {
+    let w = Workspace::new();
+    w.write(
+        "eval.nix",
+        r#"_: { options.hostname = { _type = "option"; type = {
+      name = "strMatching"; functor.payload.pattern = "[a-z]+";
+      check = s: builtins.match "[a-z]+" s != null;
+    }; }; }"#,
+    );
+    let uri = Url::from_file_path(w.0.join("editor.yax")).unwrap();
+    let source = r#"module Editor { hostname: "laptop" }
+evalModulesWith(import ./eval.nix, { modules: [Editor] })"#;
+    let mut requests = vec![
+        json!({"id":0,"method":"initialize"}),
+        open(&uri, source),
+        json!({"id":1,"method":"textDocument/hover","params":{
+            "textDocument":{"uri":uri.as_str()},"position":{"line":0,"character":source.find("hostname").unwrap()}
+        }}),
+    ];
+    requests.extend(shutdown());
+    let frames = session(&w, requests);
+    assert_eq!(
+        response(&frames, 1)["result"]["contents"]["value"],
+        "String\nNix option pattern: [a-z]+"
+    );
+}
+
+#[test]
 fn hover_targets_the_attribute_name_and_its_inferred_type() {
     let w = Workspace::new();
     let flake = Url::from_file_path(w.0.join("flake.yax")).unwrap();

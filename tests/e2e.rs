@@ -85,6 +85,62 @@ fn aliases_records_lists_and_lazy_boundary_checks() {
 }
 
 #[test]
+fn untagged_unions_and_package_contracts_across_nix() {
+    let w = Workspace::new();
+    w.write(
+        "api.yax",
+        r#"type Scalar = String | Bool | Int;
+        {
+          scalar: (v: Scalar) => v,
+          mixed: (xs: List<Scalar>) => xs,
+          homogeneous: (xs: List<String> | List<Int>) => xs,
+          optional: (xs: List<Int> | Bool) => xs,
+          item: (v: Package | Int) => v,
+          narrow: (v: Scalar) => v as String,
+          inc: (v: Int | Float) => v + 1,
+          package: (v: Package) => v,
+        }"#,
+    );
+    ok(w.cli(&["compile", "api.yax"]));
+    let values = r#"let a = import ./api.nix; in [
+      (a.scalar true) (a.mixed [ "s" 42 ]) (a.homogeneous [1 2])
+      (a.inc 2.5) (a.narrow "x")
+    ]"#;
+    assert_eq!(w.eval(values), json!([true, ["s", 42], [1, 2], 3.5, "x"]));
+    fails(
+        w.nix("(import ./api.nix).homogeneous [1 true]"),
+        "expected List<String> | List<Int>",
+    );
+    assert_eq!(
+        w.eval(r#"builtins.head ((import ./api.nix).optional [ 42 (throw "unused") ])"#),
+        json!(42)
+    );
+    assert_eq!(
+        w.eval(r#"((import ./api.nix).item { type = "derivation"; }).type"#),
+        json!("derivation")
+    );
+    fails(w.nix("(import ./api.nix).narrow 42"), "expected String");
+    fails(
+        w.nix("(import ./api.nix).scalar {}"),
+        "expected String | Bool | Int",
+    );
+    fails(w.nix("(import ./api.nix).package {}"), "expected Package");
+    assert_eq!(
+        w.eval(r#"let p = builtins.storeDir + "/example"; in (import ./api.nix).package p == p"#),
+        json!(true)
+    );
+    assert_eq!(
+        w.eval(r#"((import ./api.nix).package {type="derivation"; unused=throw "lazy";}).type"#),
+        json!("derivation")
+    );
+    w.write("client.yax", r#"(import ./api.yax).mixed(["s", 42, true])"#);
+    ok(w.cli(&["compile", "client.yax"]));
+    assert_eq!(w.eval("import ./client.nix"), json!(["s", 42, true]));
+    w.write("bad.yax", "(v: Int | String) => v + 1");
+    fails(w.cli(&["check", "bad.yax"]), "numeric addition");
+}
+
+#[test]
 fn conditional_and_dynamic_addition_preserve_types() {
     let w = Workspace::new();
     w.write(

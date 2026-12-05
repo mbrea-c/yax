@@ -17,7 +17,7 @@
 ["module" "modules" "discover" "pub" "mod" "from" "let" "in" "as"] @keyword
 ["if" "then" "else" "match"] @keyword.conditional
 "import" @keyword.import
-["=" "->" "=>" "+" "++" "==" "!=" "&" "?" "@"] @operator
+["=" "->" "=>" "+" "++" "==" "!=" "&" "|" "?" "@"] @operator
 ["(" ")" "[" "]" "{" "}" "<" ">"] @punctuation.bracket
 ["." "," ";" ":"] @punctuation.delimiter
 ["..." ".." "_"] @punctuation.special
@@ -37,7 +37,7 @@
 (compact_type_parameters) @type
 (type_name) @type
 ((type_name) @type.builtin
-  (#any-of? @type.builtin "Bool" "Int" "Float" "String" "Path" "Dyn" "Self" "Module"))
+  (#any-of? @type.builtin "Bool" "Int" "Float" "String" "Path" "Package" "Json" "Dyn" "Self" "Module"))
 ["List" "Attrs"] @type.builtin
 
 (attribute_path (_) @property)
@@ -45,6 +45,7 @@
 (interface_field name: (_) @property)
 (selection name: (_) @property)
 (parameter name: (identifier) @variable.parameter)
+(module_params (identifier) @variable.parameter)
 (pattern_parameter alias: (identifier) @variable.parameter)
 (method_parameters "self" @variable.parameter.builtin)
 ((identifier) @variable.builtin (#eq? @variable.builtin "self"))

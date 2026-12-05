@@ -33,7 +33,8 @@ impl Receiver {
             }
             Self::Json => matches!(
                 ty,
-                Type::Unit
+                Type::Json
+                    | Type::Unit
                     | Type::Bool
                     | Type::Int
                     | Type::Float

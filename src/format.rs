@@ -7,8 +7,9 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
     let mut tokens = lex(source)?;
     let mut optional_delimiters = BTreeSet::new();
     let mut compact_fields = BTreeSet::new();
-    let mut family_in = BTreeSet::new();
+    let mut family_tokens = BTreeSet::new();
     let mut statement_ends = BTreeSet::new();
+    let mut module_item_starts = BTreeSet::new();
     let mut indices = BTreeSet::new();
     let mut patterns = BTreeSet::new();
     let mut fields = BTreeSet::new();
@@ -19,11 +20,14 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
         if role == NameRole::StatementEnd {
             statement_ends.insert(offset);
         }
+        if role == NameRole::ModuleItemStart {
+            module_item_starts.insert(offset);
+        }
         if role == NameRole::IndexStart {
             indices.insert(offset);
         }
-        if role == NameRole::Keyword && source[offset..].starts_with("in") {
-            family_in.insert(offset);
+        if matches!(role, NameRole::FamilyKeyword | NameRole::FamilyEnd) {
+            family_tokens.insert(offset);
         }
         if role == NameRole::OptionalDelimiter {
             optional_delimiters.insert(offset);
@@ -44,6 +48,8 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
     })?;
     tokens = whole_strings(source, tokens);
     let mut normalized = Vec::with_capacity(tokens.len());
+    let mut item_ends: BTreeSet<_> = file.declaration_ends.into_iter().collect();
+    let mut next_starts_item = false;
     let mut next = "";
     for mut token in tokens.into_iter().rev() {
         let offset = token.span.start;
@@ -56,6 +62,12 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
             token.text = ",";
         }
         if token.kind != Kind::Comment {
+            // Mark the last printed token of the previous member so an inline
+            // comment stays with it and a leading comment follows the blank line.
+            if next_starts_item {
+                item_ends.insert(token.span.end);
+            }
+            next_starts_item = module_item_starts.contains(&offset);
             next = token.text;
         }
         normalized.push(token);
@@ -109,8 +121,11 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
             && !matches!(next, "=" | "." | ":");
         let closes_group = matches!(s, "}" | ")" | "]" | ">")
             && groups.last().is_some_and(|&(vertical, _)| vertical);
-        let closes =
-            closes_group || (s == "in" && is_keyword && !family_in.contains(&t.span.start));
+        let family_token = family_tokens.contains(&t.span.start);
+        if family_token && matches!(s, "params" | "for" | "at" | "entrypoint" | "using") {
+            newline = true;
+        }
+        let closes = closes_group || (s == "in" && is_keyword && !family_token);
         if closes {
             indent = indent.saturating_sub(1)
         }
@@ -151,7 +166,11 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
                 indent += 1;
                 newline = true
             }
+            "family" if family_token => indent += 1,
             ";" => {
+                if family_token {
+                    indent -= 1;
+                }
                 newline = true;
             }
             "," if groups.last().is_some_and(|&(vertical, _)| vertical) => newline = true,
@@ -166,7 +185,7 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
         {
             out.push(',');
         }
-        if file.declaration_ends.binary_search(&t.span.end).is_ok() {
+        if item_ends.contains(&t.span.end) {
             newline = true;
             between_items = true;
         }
@@ -306,8 +325,6 @@ fn wrap_tokens(code: &str, width: usize) -> Result<Vec<Token<'_>>> {
 
 fn wrap_line(out: &mut String, code: &str, base: usize, width: usize) -> Result<usize> {
     let tokens = wrap_tokens(code, width)?;
-    let family = tokens.first().is_some_and(|t| t.text == "family")
-        && tokens.get(1).is_some_and(|t| t.kind == Kind::Word);
     let mut depths = Vec::with_capacity(tokens.len());
     let mut columns = Vec::with_capacity(tokens.len());
     let mut column = 0;
@@ -358,18 +375,7 @@ fn wrap_line(out: &mut String, code: &str, base: usize, width: usize) -> Result<
             (start + 1..=fit)
                 .min_by_key(|&i| {
                     (
-                        if family
-                            && depths[i] == 0
-                            && tokens[i - 1].text != "."
-                            && matches!(
-                                tokens[i].text,
-                                "params" | "for" | "at" | "entrypoint" | "using"
-                            )
-                        {
-                            0
-                        } else {
-                            break_rank(tokens[i - 1].text, &tokens[i])
-                        },
+                        break_rank(tokens[i - 1].text, &tokens[i]),
                         depths[i],
                         std::cmp::Reverse(i),
                     )
@@ -392,7 +398,7 @@ fn wrap_line(out: &mut String, code: &str, base: usize, width: usize) -> Result<
 fn break_rank(prev: &str, next: &crate::parser::Token<'_>) -> u8 {
     match (prev, next.text) {
         _ if next.kind == Kind::Comment => 0,
-        ("=>", _) => 1,
+        ("=>", _) | (")", "in") => 1,
         (",", _) => 2,
         ("(" | "[", _) => 3,
         ("=" | ":", _) => 4,

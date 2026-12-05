@@ -37,6 +37,11 @@ impl Api {
                     info.owner = format!("nix:{input}:{}", info.owner);
                     scope(shape, input);
                 }
+                Type::Union(parts) => {
+                    for p in parts {
+                        scope(p, input);
+                    }
+                }
                 Type::Intersection(parts, shape) => {
                     for part in parts {
                         scope(part, input);

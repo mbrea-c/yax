@@ -2,12 +2,110 @@ use super::*;
 use crate::check::quote;
 use serde_json::Value;
 
+#[derive(Clone, Default, PartialEq, serde::Serialize)]
+pub(super) struct Demand {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attrs: Option<Box<Self>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    list: Option<Box<Self>>,
+}
+
+impl Demand {
+    fn observe(&mut self, path: &[String], ty: &Type) {
+        if let Some((_, tail)) = path.split_first() {
+            self.attrs
+                .get_or_insert_with(Default::default)
+                .observe(tail, ty);
+            return;
+        }
+        match ty {
+            Type::Observed(base, fields) => {
+                self.observe(&[], base);
+                for field in fields.values() {
+                    self.attrs
+                        .get_or_insert_with(Default::default)
+                        .observe(&[], field);
+                }
+            }
+            Type::Record(fields) | Type::OpenRecord(fields) => {
+                let item = self.attrs.get_or_insert_with(Default::default);
+                for field in fields.values() {
+                    item.observe(&[], field);
+                }
+            }
+            Type::Attrs(t) => self
+                .attrs
+                .get_or_insert_with(Default::default)
+                .observe(&[], t),
+            Type::List(t) => self
+                .list
+                .get_or_insert_with(Default::default)
+                .observe(&[], t),
+            Type::Union(parts) => {
+                for t in parts {
+                    self.observe(&[], t);
+                }
+            }
+            Type::Named(n) => self.observe(&[], &n.data),
+            Type::Contract(_, t) | Type::Object(_, t) | Type::View(_, t) => self.observe(&[], t),
+            _ => {}
+        }
+    }
+}
+
+// A frontier in the projection is a gradual read. Before checking writes we
+// expand it if specialization revealed additional list or dictionary layers.
+fn decoded(v: &Value, open: bool, deferred: &mut bool) -> Option<Type> {
+    if v == "Uninspected" {
+        *deferred = true;
+        return Some(Type::Dyn);
+    }
+    // An opaque alternative of a freeform value is checked by the Nix module
+    // system. Preserve that boundary at the point where it occurs.
+    if open && v.get("opaque").is_some() {
+        return Some(Type::Dyn);
+    }
+    if let Some(xs) = v["Union"].as_array() {
+        let parts: Vec<_> = xs.iter().map(|x| decoded(x, open, deferred)).collect();
+        if !open && parts.iter().any(Option::is_none) {
+            return None;
+        }
+        let known: Vec<_> = parts.into_iter().flatten().collect();
+        return (!known.is_empty()).then(|| Type::union(known));
+    }
+    for (key, wrap) in [
+        ("Attrs", Type::Attrs as fn(Box<Type>) -> Type),
+        ("List", Type::List),
+    ] {
+        if let Some(inner) = v.get(key) {
+            let ty = decoded(inner, open, deferred).or_else(|| open.then_some(Type::Dyn))?;
+            return Some(wrap(Box::new(ty)));
+        }
+    }
+    serde_json::from_value(v.clone()).ok()
+}
+
+fn contract(entry: &Value) -> Option<(Type, Vec<Type>, bool)> {
+    let mut deferred = false;
+    if let Some(ty) = decoded(&entry["type"], false, &mut deferred) {
+        return Some((ty, vec![], deferred));
+    }
+    let open = entry["freeform"] == true;
+    let choices: Vec<_> = entry["writes"]
+        .as_array()?
+        .iter()
+        .filter_map(|v| decoded(v, open, &mut deferred))
+        .collect();
+    (open || !choices.is_empty()).then_some((Type::Dyn, choices, deferred))
+}
+
 // A schema is an evaluator plus its actual imported modules, followed by zero or
 // more keyed submodule boundaries. No inventory key participates in its identity.
 #[derive(Clone)]
 pub(super) struct Schema {
     origin: PathBuf,
     evaluator: String,
+    dynamic_pkgs: Option<(Node, Span, OptionPath)>,
     parents: Vec<(Vec<String>, OptionPath)>,
     modules: Vec<String>,
 }
@@ -16,6 +114,7 @@ impl Schema {
         Self {
             origin: origin.into(),
             evaluator,
+            dynamic_pkgs: None,
             parents: Vec::new(),
             modules: Vec::new(),
         }
@@ -40,14 +139,14 @@ impl Schema {
             modules.join(" ")
         );
         for (modules, path) in levels {
-            let key = next
+            let path_keys = next
                 .unwrap()
                 .iter()
                 .map(|s| quote(s))
                 .collect::<Vec<_>>()
-                .join(".");
+                .join(" ");
             options = format!(
-                "(let container = ({options}).{key}.type; t = container.nestedTypes.elemType or container; in (t.substSubModules (t.getSubModules ++ [ {} ])).getSubOptions [])",
+                "(let path = [ {path_keys} ]; root = optionRoot ({options}) [] (builtins.head path); container = (builtins.foldl' (o: k: o.${{k}}) root (builtins.tail path)).type; t = container.nestedTypes.elemType or container; in (t.substSubModules (t.getSubModules ++ [ {} ])).getSubOptions [])",
                 modules.join(" ")
             );
             next = path;
@@ -74,7 +173,7 @@ impl Project<'_> {
             return Ok(());
         };
         let origin = (schema.origin.clone(), 0);
-        let mut requests = BTreeSet::new();
+        let mut requests = instance.reads.clone();
         let mut arguments = BTreeSet::new();
         for (node, args) in &instance.modules {
             let f = &self.facts[node];
@@ -97,10 +196,25 @@ impl Project<'_> {
                         .cloned(),
                 );
             }
-            requests.extend(f.reads.iter().cloned());
             requests.extend(f.options.keys().cloned());
         }
         for (node, _) in &instance.modules {
+            let facts = &self.facts[node];
+            // Omitting an inventory-dependent package override would query a
+            // different package set. Carry this limitation into child schemas.
+            for w in &facts.writes {
+                let affects_pkgs = matches!(w.path.first().map(String::as_str), Some("nixpkgs"))
+                    || w.path
+                        .starts_with(&["_module".into(), "args".into(), "pkgs".into()]);
+                if affects_pkgs
+                    && !facts
+                        .static_config
+                        .iter()
+                        .any(|(p, _)| w.path.starts_with(p))
+                {
+                    schema.dynamic_pkgs = Some((node.clone(), w.span.clone(), w.path.clone()));
+                }
+            }
             let mut definitions = String::new();
             for (path, value) in &self.facts[node].static_config {
                 if (1..=path.len()).any(|n| instance.policies.contains_key(&path[..n])) {
@@ -118,36 +232,137 @@ impl Project<'_> {
         }
         requests.extend(instance.writes.iter().map(|(_, w)| w.path.clone()));
         requests.extend(instance.families.iter().map(|f| f.decl.path.clone()));
-        let requests: BTreeSet<_> = requests
-            .iter()
-            .flat_map(|p| (1..=p.len()).map(|i| p[..i].to_vec()))
-            .collect();
+        let mut demands = BTreeMap::<OptionPath, Demand>::new();
+        for path in &requests {
+            for n in 1..=path.len() {
+                demands
+                    .entry(path[..n].to_vec())
+                    .or_default()
+                    .observe(&path[n..], &Type::Dyn);
+            }
+        }
+        for (_, write) in &instance.writes {
+            for n in 1..=write.path.len() {
+                demands
+                    .get_mut(&write.path[..n])
+                    .unwrap()
+                    .observe(&write.path[n..], &write.ty);
+            }
+        }
+        let declared: BTreeSet<_> = instance.policies.keys().filter_map(|p| p.first()).collect();
         instance.open = false;
         if requests.is_empty() && arguments.is_empty() {
             return Ok(());
         }
-        let ctx = &self.module_contexts[&schema.origin];
-        let options = schema.options();
-        let query = format!(
-            "let inputs = rootInputs; lib = inputs.nixpkgs.lib; options = {options}; in {{ paths = ({}) {{ inherit options; requests = builtins.fromJSON {}; }}; args = builtins.filter (n: builtins.hasAttr n (options._module.args.value or {{}})) (builtins.fromJSON {}); }}",
-            include_str!("schema.nix"),
-            quote(&serde_json::to_string(&requests).unwrap()),
-            quote(&serde_json::to_string(&arguments).unwrap())
-        );
-        let json = self.query_schema(ctx, &query).map_err(|err| {
-            self.diagnostic(
-                &origin,
-                &(0..0),
+        let package_paths: BTreeSet<_> = instance
+            .modules
+            .iter()
+            .flat_map(|(n, args)| {
+                let facts = &self.facts[n];
+                facts.package_paths.keys().filter(move |_| {
+                    args.as_ref()
+                        .and_then(|a| a.get("pkgs"))
+                        .is_none_or(|t| *t == Type::Dyn)
+                })
+            })
+            .collect();
+        if !package_paths.is_empty() {
+            if let Some((node, span, path)) = &schema.dynamic_pkgs {
+                return Err(self.diagnostic(
+                    node,
+                    span,
+                    format!(
+                        "cannot certify pkgs with a runtime-dependent definition of {}",
+                        path.join(".")
+                    ),
+                ));
+            }
+            // Capture the evaluator's real argument, including specialArgs and
+            // overlays. Reading its default avoids merging or coercing pkgs.
+            schema.modules.push("({ lib, pkgs, ... }: { options.__yaxPackageScope = lib.mkOption { type = lib.types.raw; default = { inherit pkgs; isPackage = lib.types.package.check; }; internal = true; }; })".into());
+        }
+        let samples: Vec<_> = instance
+            .writes
+            .iter()
+            .flat_map(|(node, w)| w.literals.iter().map(move |literal| (node, w, literal)))
+            .collect();
+        let literals: Vec<_> = samples
+            .iter()
+            .map(|(_, w, literal)| serde_json::json!({"path": w.path, "literal": literal}))
+            .collect();
+        let query = serde_json::json!({"declared": declared, "literals": literals, "packagePaths": package_paths, "arguments": arguments});
+        let json = self
+            .inspect_schema(schema, &demands, query)
+            .map_err(|err| {
+                self.diagnostic(
+                    &origin,
+                    &(0..0),
+                    format!(
+                        "cannot inspect option declarations for {}: {err}",
+                        prefix.join(".")
+                    ),
+                )
+            })?;
+        if let Some(index) = json["invalid"]
+            .as_array()
+            .and_then(|xs| xs.first())
+            .and_then(Value::as_u64)
+        {
+            let (node, w, literal) = samples[index as usize];
+            return Err(self.diagnostic(
+                node,
+                &literal.span,
                 format!(
-                    "cannot inspect option declarations for {}: {err}",
-                    prefix.join(".")
+                    "option {} rejects literal {:?} under its Nix type predicate",
+                    dotted(prefix, &w.path),
+                    literal.value
                 ),
-            )
-        })?;
+            ));
+        }
+        for entry in json["packages"].as_array().into_iter().flatten() {
+            let path: OptionPath = serde_json::from_value(entry["path"].clone()).unwrap();
+            let ty: Type = serde_json::from_value(entry["type"].clone()).map_err(|_| {
+                let (node, span) = instance
+                    .modules
+                    .iter()
+                    .find_map(|(n, _)| self.facts[n].package_paths.get(&path).map(|span| (n, span)))
+                    .unwrap();
+                self.diagnostic(
+                    node,
+                    span,
+                    format!("unknown package attribute pkgs.{}", path.join(".")),
+                )
+            })?;
+            let mut tree = instance
+                .pkgs
+                .get_or_insert_with(|| Type::Attrs(Box::new(Type::Dyn)));
+            for key in path {
+                if !matches!(tree, Type::Observed(..)) {
+                    let base = std::mem::replace(tree, Type::Dyn);
+                    *tree = Type::Observed(Box::new(base), Types::new());
+                }
+                let Type::Observed(_, fields) = tree else {
+                    unreachable!()
+                };
+                tree = fields
+                    .entry(key)
+                    .or_insert_with(|| Type::Attrs(Box::new(Type::Dyn)));
+            }
+            // A string/path looked up here already failed the actual package
+            // predicate. Preserve that fact for foreign package assignments.
+            *tree = if matches!(ty, Type::String | Type::Path) {
+                Type::Observed(Box::new(ty), Types::new())
+            } else {
+                ty
+            };
+        }
         let supplied: Vec<String> = serde_json::from_value(json["args"].clone())
             .map_err(|e| self.diagnostic(&origin, &(0..0), e.to_string()))?;
         for (_, scope) in &mut instance.modules {
             if let Some(scope) = scope {
+                if !package_paths.is_empty() {
+                    scope.entry("pkgs".into()).or_insert(Type::Dyn);
+                }
                 for n in &supplied {
                     scope.entry(n.clone()).or_insert(Type::Dyn);
                 }
@@ -172,18 +387,8 @@ impl Project<'_> {
                     instance.policies.insert(path, Some(Policy::Submodule));
                 }
                 _ => {
-                    let known: Vec<Type> = entry["writes"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|t| serde_json::from_value(t.clone()).ok())
-                        .collect();
-                    let ty: Type = serde_json::from_value(entry["type"].clone()).or_else(|_| {
-                        if !known.is_empty() {
-                            instance.alternatives.insert(path.clone(), known);
-                            return Ok(Type::Dyn);
-                        }
-                        Err(self.diagnostic(
+                    let (ty, choices, deferred) = contract(entry).ok_or_else(|| {
+                        self.diagnostic(
                             &origin,
                             &(0..0),
                             format!(
@@ -191,7 +396,7 @@ impl Project<'_> {
                                 dotted(prefix, &path),
                                 entry["type"]
                             ),
-                        ))
+                        )
                     })?;
                     if let Some(local) = instance.typed_options.get(&path)
                         && !accepts(local, &ty)
@@ -203,6 +408,20 @@ impl Project<'_> {
                         ));
                     }
                     if !instance.policies.contains_key(&path) {
+                        if let Some(pattern) = entry["pattern"].as_str() {
+                            instance.patterns.insert(path.clone(), pattern.to_owned());
+                        }
+                        if deferred {
+                            instance
+                                .deferred_types
+                                .insert(path.clone(), demands[&path].clone());
+                        }
+                        if !choices.is_empty() {
+                            instance.alternatives.insert(path.clone(), choices);
+                        }
+                        if entry["freeform"] == true {
+                            instance.freeform_paths.insert(path.clone());
+                        }
                         instance.foreign_types.insert(path.clone());
                         instance.typed_options.insert(path.clone(), ty);
                         instance.policies.insert(path.clone(), None);
@@ -216,14 +435,84 @@ impl Project<'_> {
         Ok(())
     }
 
-    fn query_schema(&self, ctx: &crate::modules::Context, query: &str) -> Result<Value, String> {
+    pub(super) fn refine_foreign_writes(
+        &self,
+        instance: &mut Instance,
+        checked: &Checked,
+    ) -> Result<(), Diagnostic> {
+        if instance.deferred_types.is_empty() {
+            return Ok(());
+        }
+        let mut requests = instance.deferred_types.clone();
+        for (node, w) in &instance.writes {
+            for n in 1..=w.path.len() {
+                if let Some(demand) = requests.get_mut(&w.path[..n]) {
+                    for actual in checked
+                        .facts
+                        .get(node)
+                        .into_iter()
+                        .flatten()
+                        .flat_map(|f| &f.writes)
+                        .filter(|a| a.span == w.span && a.origin == w.origin)
+                    {
+                        demand.observe(&w.path[n..], &actual.ty);
+                    }
+                }
+            }
+        }
+        requests.retain(|p, d| instance.deferred_types.get(p) != Some(d));
+        if requests.is_empty() {
+            return Ok(());
+        }
+        let schema = instance.schema.as_ref().unwrap();
+        let origin = (schema.origin.clone(), 0);
+        let json = self
+            .inspect_schema(schema, &requests, serde_json::json!({}))
+            .map_err(|e| self.diagnostic(&origin, &(0..0), e))?;
+        for entry in json["paths"].as_array().unwrap() {
+            let path: OptionPath = serde_json::from_value(entry["path"].clone()).unwrap();
+            let (ty, choices, _) = contract(entry).ok_or_else(|| {
+                self.diagnostic(
+                    &origin,
+                    &(0..0),
+                    format!("cannot certify foreign option {}", path.join(".")),
+                )
+            })?;
+            instance.typed_options.insert(path.clone(), ty);
+            if choices.is_empty() {
+                instance.alternatives.remove(&path);
+            } else {
+                instance.alternatives.insert(path, choices);
+            }
+        }
+        Ok(())
+    }
+
+    fn inspect_schema(
+        &self,
+        schema: &Schema,
+        requests: &BTreeMap<OptionPath, Demand>,
+        mut args: Value,
+    ) -> Result<Value, String> {
+        args["requests"] = requests
+            .iter()
+            .map(|(path, demand)| serde_json::json!({"path":path,"demand":demand}))
+            .collect();
+        let query = format!(
+            "let inputs = rootInputs; lib = inputs.nixpkgs.lib; options = {}; in ({}) ((builtins.fromJSON {}) // {{ inherit options optionRoot; }})",
+            schema.options(),
+            include_str!("schema.nix"),
+            quote(&args.to_string())
+        );
+        let ctx = &self.module_contexts[&schema.origin];
         let key = format!("{}:{}:{query}", ctx.instance, ctx.nix_lock);
         if let Some(v) = self.schema_cache.borrow().get(&key) {
             return Ok(v.clone());
         }
         let inputs = scope_inputs("inputs", ctx);
         let expr = format!(
-            "let allInputs = ({}) (builtins.fromJSON {}) (builtins.fromJSON {}); rootInputs = {inputs}; in {query}",
+            "let optionRoot = ({}); allInputs = ({}) (builtins.fromJSON {}) (builtins.fromJSON {}); rootInputs = {inputs}; in {query}",
+            include_str!("option-root.nix"),
             include_str!("locked-inputs.nix"),
             quote(&ctx.nix_lock.to_string()),
             quote(&serde_json::to_string(ctx.nix_local_sources.as_ref()).unwrap())
@@ -267,7 +556,15 @@ impl Project<'_> {
 // predicate when the option value is forced.
 pub(super) fn accepts_path_string(expected: &Type, actual: &Type) -> bool {
     match (expected, actual) {
-        (Type::Path, Type::String) => true,
+        (_, Type::Union(parts)) => parts
+            .iter()
+            .all(|p| accepts(expected, p) || accepts_path_string(expected, p)),
+        (Type::Union(parts), _) => parts
+            .iter()
+            .any(|p| accepts(p, actual) || accepts_path_string(p, actual)),
+        (Type::Package, Type::Observed(_, _)) => false,
+        (_, Type::Observed(base, _)) => accepts_path_string(expected, base),
+        (Type::Path, Type::String) | (Type::Package, Type::String | Type::Path) => true,
         (Type::List(e), Type::List(a)) | (Type::Attrs(e), Type::Attrs(a)) => {
             accepts_path_string(e, a)
         }

@@ -80,12 +80,17 @@ impl Project<'_> {
                     })?;
                     queue.extend(facts.imports.iter().filter_map(|(n, _)| n.clone()));
                     for (name, body) in &facts.contributions {
-                        if let Some(args) = outer.get(&name.name)
-                            && let Some(capture) = facts.contribution_captures[body]
-                                .iter()
-                                .find(|k| k.as_str() != "lib" && !args.contains_key(*k))
+                        if let Some(params) = outer.get(&name.name)
+                            && let Some(capture) =
+                                facts.contribution_captures[body].iter().find(|k| {
+                                    if facts.params.contains(*k) {
+                                        !params.contains_key(*k)
+                                    } else {
+                                        k.as_str() != "lib"
+                                    }
+                                })
                         {
-                            return Err(self.diagnostic(&member, &name.span, format!("contribution to {} captures {capture} from the selected module; request arguments in the contribution's own module header", name.name)));
+                            return Err(self.diagnostic(&member, &name.span, format!("contribution to {} captures {capture} from the selected module; bind the values available at the destination in the contribution's own header", name.name)));
                         }
                         projection
                             .slots
@@ -98,7 +103,7 @@ impl Project<'_> {
             }
         }
         let mut scopes = outer.clone();
-        scopes.insert(family.name.clone(), family.decl.args.clone());
+        scopes.insert(family.name.clone(), family.decl.params.clone());
         for child in &mut family.children {
             self.resolve_entrypoints(child, &local, &scopes)?;
         }
@@ -306,10 +311,10 @@ impl Project<'_> {
             if d.evaluator.is_none() {
                 args.insert("name".into(), Type::String);
             }
-            args.extend(d.args.clone());
             let variants = self.entrypoint_variants(&f);
             let mut child = Instance {
                 family: true,
+                params: Some(d.params.clone()),
                 evaluated_output: d.evaluator.is_some(),
                 schema,
                 families: f.children,

@@ -1,6 +1,7 @@
 pub module pkg::features::Zathura {
   contribute Homes({ config, lib, ... }) {
     programs.zathura.enable: true,
+
     programs.zathura.extraConfig: lib.mkIf(config.programs.tyrian.enable, "include tyrian"),
   }
 }

@@ -73,6 +73,7 @@ pub(super) fn schema_config(
     if let Form::Record(r) = &expr.form
         && r.constructor.is_none()
         && r.methods.is_empty()
+        && !r.fields.is_empty()
     {
         for (keys, value) in &r.fields {
             let len = path.len();
@@ -95,30 +96,55 @@ impl Checker<'_> {
         env: &Types,
         span: &Span,
     ) -> Result<(Type, String)> {
-        let Form::Select(_, method) = &fun.form else {
-            return self.call(fun, arg, env, span);
+        // Multi-argument calls are curried in the AST. The explicit form lets
+        // libraries supply any evaluator with the standard modules/options API.
+        let explicit = if let Form::Call(head, evaluator) = &fun.form
+            && matches!(&head.form, Form::Var(n) if n == "evalModulesWith" && !env.contains_key(n))
+        {
+            Some(evaluator.as_ref())
+        } else {
+            None
         };
-        if !matches!(method.name.as_str(), "nixosSystem" | "evalModules") {
+        let target = explicit.unwrap_or(fun);
+        let fallback = |checker: &mut Self, message: &str| {
+            if explicit.is_some() {
+                Err(Error::at(span.clone(), message))
+            } else {
+                checker.call(fun, arg, env, span)
+            }
+        };
+        if explicit.is_none()
+            && !matches!(&target.form, Form::Select(_, k) if matches!(k.name.as_str(), "nixosSystem" | "evalModules"))
+        {
             return self.call(fun, arg, env, span);
         }
-        let Some(eval) = schema_expression(fun, self.path) else {
-            return self.call(fun, arg, env, span);
+        let Some(eval) = schema_expression(target, self.path) else {
+            return fallback(
+                self,
+                "the checked evaluator must be resolvable from locked inputs or a local import",
+            );
         };
         let Form::Record(record) = &arg.form else {
-            return self.call(fun, arg, env, span);
+            return fallback(
+                self,
+                "a checked evaluator needs an argument record with a modules list",
+            );
         };
         let Some((_, list)) = record
             .fields
             .iter()
             .find(|(p, _)| p.len() == 1 && p[0].name == "modules")
         else {
-            return self.call(fun, arg, env, span);
+            return fallback(self, "a checked evaluator needs a modules field");
         };
         let Form::List(items) = &list.form else {
-            return self.call(fun, arg, env, span);
+            return fallback(
+                self,
+                "a checked evaluator needs a statically known modules list",
+            );
         };
         self.config_reads.push(Default::default());
-        let value = self.call(fun, arg, env, span)?;
+        let value = self.call(target, arg, env, span)?;
         self.config_reads.pop();
         let mut facts = Facts::default();
         for item in items {
@@ -129,13 +155,19 @@ impl Checker<'_> {
                 .unwrap_or(Type::Dyn);
             let node = self.module_node(&ty);
             if node.is_none() {
+                if explicit.is_some() && matches!(item.form, Form::Record(_) | Form::Lambda(..)) {
+                    return Err(Error::at(
+                        item.span.clone(),
+                        "use a native module { ... } to check an inline module body",
+                    ));
+                }
                 facts
                     .foreign
                     .push((item.span.clone(), schema_expression(item, self.path)));
             }
             facts.imports.push((node, item.span.clone()));
         }
-        if facts.imports.iter().any(|(n, _)| n.is_some()) {
+        if explicit.is_some() || facts.imports.iter().any(|(n, _)| n.is_some()) {
             let mut fields = String::new();
             for (path, value) in &record.fields {
                 if path[0].name == "modules" {
@@ -244,6 +276,7 @@ impl Checker<'_> {
                     .map(|(name, _)| name)
                     .filter(|name| {
                         facts.requested.contains(*name)
+                            || facts.params.contains(*name)
                             || module
                                 .pattern
                                 .alias
@@ -257,7 +290,7 @@ impl Checker<'_> {
             contributions
                 .entry(name.name.clone())
                 .or_default()
-                .push(format!("(let member = {}; in if definition ? key then {{ key = definition.key + {}; imports = [ member ]; }} else member)", value.nix, quote(&format!(":contribution:{}", name.span.start))));
+                .push(format!("(params: let member = yaxProject [] params params null true ({}); in if definition ? key then {{ key = definition.key + {}; imports = [ member ]; }} else member)", value.nix, quote(&format!(":contribution:{}", name.span.start))));
         }
         let mut slots = String::new();
         for (name, values) in contributions {
@@ -292,19 +325,15 @@ impl Checker<'_> {
                 chain.push(p);
             }
             let mut local = env.clone();
-            let mut args = Types::new();
+            let mut params = Types::new();
             let mut binds = String::new();
             for item in chain.iter().rev() {
                 let n = &item.parameter;
                 let ty = self.annotation(&item.ty)?;
-                if matches!(
-                    n.name.as_str(),
-                    "config" | "lib" | "options" | "specialArgs" | "_class" | "_prefix" | "name"
-                ) || args.insert(n.name.clone(), ty.clone()).is_some()
-                {
+                if params.insert(n.name.clone(), ty.clone()).is_some() {
                     return Err(Error::at(
                         n.span.clone(),
-                        "family parameter shadows a module argument or an inherited parameter",
+                        "family parameter shadows an inherited parameter",
                     ));
                 }
                 if item.name.name != f.name.name {
@@ -313,7 +342,7 @@ impl Checker<'_> {
                 }
             }
             let source = self.expr(&f.source, &local)?;
-            let item_ty = &args[&f.parameter.name];
+            let item_ty = &params[&f.parameter.name];
             let expected = Type::Attrs(Box::new(item_ty.clone()));
             if source.ty != Type::Dyn && !satisfies(&expected, &source.ty) {
                 return Err(Error::at(
@@ -357,7 +386,7 @@ impl Checker<'_> {
                 .as_ref()
                 .map(|e| self.expr(e, &local))
                 .transpose()?;
-            let mut symbols: BTreeMap<_, _> = args
+            let mut symbols: BTreeMap<_, _> = params
                 .keys()
                 .filter(|n| *n != &f.parameter.name)
                 .map(|n| (n.clone(), Selection::Variable(n.clone())))
@@ -388,8 +417,14 @@ impl Checker<'_> {
                     .map(|f| quote(&f.name.name))
                     .collect::<Vec<_>>()
                     .join(" ");
-                selected = format!("[ (project [ {scope} ] {name} true ({})) ]", v.nix);
-                ancestors = format!("[ (project [ {scope} ] target false ({})) ]", v.nix);
+                selected = format!(
+                    "[ (yaxProject [ {scope} ] params params {name} true ({})) ]",
+                    v.nix
+                );
+                ancestors = format!(
+                    "[ (yaxProject [ {scope} ] params targetParams target false ({})) ]",
+                    v.nix
+                );
             }
             let child_names = defs
                 .values()
@@ -397,17 +432,17 @@ impl Checker<'_> {
                 .filter(|child| selecting.contains(&child.name.name))
                 .map(|child| quote(&child.name.name))
                 .collect::<Vec<_>>();
-            let from_children = |target: &str| {
+            let from_children = |target: &str, target_params: &str| {
                 child_names
                     .iter()
-                    .map(|c| format!(" ++ (up.{c} params {target})"))
+                    .map(|c| format!(" ++ (up.{c} params {target} {target_params})"))
                     .collect::<String>()
             };
             let extra_imports = if selecting.contains(&f.name.name) {
                 format!(
                     " ++ {}{}",
                     if selected.is_empty() { "[]" } else { &selected },
-                    from_children(&name)
+                    from_children(&name, "params")
                 )
             } else {
                 String::new()
@@ -419,7 +454,7 @@ impl Checker<'_> {
                 .collect::<Vec<_>>()
                 .join(" ");
             let body = format!(
-                "({{ ... }}: {{ imports = registry.{name}{extra_imports}; config = {whole}.lib.mkMerge ([ {{ _module.args = params; }} ] ++ [ {nested} ]); }})"
+                "({{ ... }}: {{ imports = (builtins.map (slot: slot params) registry.{name}){extra_imports}; config = {whole}.lib.mkMerge [ {nested} ]; }})"
             );
             let value = if let Some(eval) = eval {
                 let domain = Type::Record(Types::from([(
@@ -451,7 +486,7 @@ impl Checker<'_> {
                 } else {
                     &ancestors
                 };
-                upwards.push_str(&format!("{name} = inherited: target: {outer}(builtins.concatMap (v: {bind} {lifted}{}) (builtins.attrValues ({}))); ", from_children("target"), source.nix));
+                upwards.push_str(&format!("{name} = inherited: target: targetParams: {outer}(builtins.concatMap (v: {bind} {lifted}{}) (builtins.attrValues ({}))); ", from_children("target", "targetParams"), source.nix));
             }
             let route = format!("{{ {dest} = {map}; }}");
             let route = if binds.is_empty() {
@@ -472,7 +507,7 @@ impl Checker<'_> {
                     entrypoint,
                     parent: f.parent.as_ref().map(|n| n.name.clone()),
                     path,
-                    args,
+                    params,
                     span: f.name.span.clone(),
                     evaluator,
                 },
@@ -483,10 +518,7 @@ impl Checker<'_> {
             format!("({whole}.lib.recursiveUpdate {a} ({b}))")
         });
         let projection = if !selecting.is_empty() {
-            format!(
-                "project = ({}); up = {{ {upwards} }}; ",
-                include_str!("project-module.nix")
-            )
+            format!("up = {{ {upwards} }}; ")
         } else {
             String::new()
         };
@@ -505,7 +537,7 @@ impl Checker<'_> {
     }
 }
 
-pub(super) fn declared_type(expr: &Expr) -> Option<Type> {
+pub(super) fn declared_type(expr: &Expr, args: &BTreeSet<String>) -> Option<Type> {
     let Form::Call(f, arg) = &expr.form else {
         return None;
     };
@@ -528,31 +560,53 @@ pub(super) fn declared_type(expr: &Expr) -> Option<Type> {
         .fields
         .iter()
         .find(|(p, _)| p.len() == 1 && p[0].name == "type")?;
-    fn parse(e: &Expr) -> Option<Type> {
-        let (name, item) = match &e.form {
-            Form::Call(f, x) => (f.as_ref(), Some(x.as_ref())),
-            _ => (e, None),
-        };
-        let Form::Select(base, n) = &name.form else {
-            return None;
-        };
-        if !matches!(&base.form,Form::Select(lib,types) if types.name=="types" && matches!(&lib.form,Form::Var(n) if n=="lib"))
-        {
-            return None;
-        }
-        Some(match n.name.as_str() {
-            "str" | "lines" => Type::String,
-            "bool" => Type::Bool,
-            "int" => Type::Int,
-            "float" => Type::Float,
-            "path" => Type::Path,
-            "anything" | "raw" => Type::Dyn,
-            "attrsOf" => Type::Attrs(Box::new(parse(item?)?)),
-            "listOf" => Type::List(Box::new(parse(item?)?)),
-            _ => return None,
-        })
+    nix_option_type(ty, args, false)
+}
+
+pub(super) fn nix_option_type(
+    e: &Expr,
+    module_args: &BTreeSet<String>,
+    freeform: bool,
+) -> Option<Type> {
+    if module_args.contains("pkgs")
+        && let Form::Select(format, key) = &e.form
+        && key.name == "type"
+        && let Form::Call(make, args) = &format.form
+        && matches!(&args.form, Form::Record(r) if r.fields.is_empty() && r.methods.is_empty() && r.constructor.is_none())
+        && let Form::Select(formats, name) = &make.form
+        && name.name == "json"
+        && matches!(&formats.form, Form::Select(base, key) if key.name == "formats" && matches!(&base.form, Form::Var(v) if v == "pkgs"))
+    {
+        return Some(Type::Json);
     }
-    parse(ty)
+    let (name, item) = match &e.form {
+        Form::Call(f, x) => (f.as_ref(), Some(x.as_ref())),
+        _ => (e, None),
+    };
+    let Form::Select(base, n) = &name.form else {
+        return None;
+    };
+    if !module_args.contains("lib")
+        || !matches!(&base.form,Form::Select(lib,types) if types.name=="types" && matches!(&lib.form,Form::Var(n) if n=="lib"))
+    {
+        return None;
+    }
+    let element =
+        || nix_option_type(item?, module_args, freeform).or_else(|| freeform.then_some(Type::Dyn));
+    Some(match n.name.as_str() {
+        "str" | "lines" => Type::String,
+        "bool" => Type::Bool,
+        "int" => Type::Int,
+        "float" => Type::Float,
+        "package" => Type::Package,
+        "path" => Type::Path,
+        "anything" | "raw" => Type::Dyn,
+        "json" => Type::Json,
+        "attrs" => Type::Attrs(Box::new(Type::Dyn)),
+        "attrsOf" | "lazyAttrsOf" => Type::Attrs(Box::new(element()?)),
+        "listOf" => Type::List(Box::new(element()?)),
+        _ => return None,
+    })
 }
 
 fn option_type(ty: &Type, lib: &str) -> Option<String> {
@@ -581,6 +635,16 @@ fn option_type(ty: &Type, lib: &str) -> Option<String> {
         Type::Int => format!("{prefix}.int"),
         Type::Bool => format!("{prefix}.bool"),
         Type::Float => format!("{prefix}.float"),
+        Type::Package => format!("{prefix}.package"),
+        Type::Json => format!("{prefix}.json"),
+        Type::Union(parts) => {
+            let mut parts = parts.iter().rev().map(|p| option_type(p, lib));
+            let mut result = parts.next()??;
+            for part in parts {
+                result = format!("({prefix}.either {} {result})", part?);
+            }
+            result
+        }
         Type::Path => format!("{prefix}.path"),
         _ => return None,
     })

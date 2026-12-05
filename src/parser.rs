@@ -252,7 +252,7 @@ pub fn scan(source: &str) -> impl Iterator<Item = Result<Token<'_>>> {
             {
                 pos += 1;
                 Kind::Symbol
-            } else if b"{}()[]=.:,;<>+&?@".contains(&c) {
+            } else if b"{}()[]=.:,;<>+&|?@".contains(&c) {
                 if let Some(Mode::Hole { braces, .. }) = modes.last_mut() {
                     match c {
                         b'{' => *braces += 1,
@@ -288,7 +288,7 @@ pub const KEYWORDS: &[&str] = &[
     "type", "let", "in", "if", "then", "else", "true", "false", "as", "import", "enum", "match",
 ];
 pub const BUILTIN_TYPES: &[&str] = &[
-    "Bool", "Int", "Float", "String", "Path", "List", "Attrs", "Dyn", "Module",
+    "Bool", "Int", "Float", "String", "Path", "Package", "Json", "List", "Attrs", "Dyn", "Module",
 ];
 
 fn decode(t: &Token) -> Result<String> {
@@ -314,8 +314,11 @@ pub enum NameRole {
     Variant,
     FieldSeparator,
     StatementEnd,
+    ModuleItemStart,
     IndexStart,
     FieldGroup,
+    FamilyKeyword,
+    FamilyEnd,
     Keyword,
 }
 
@@ -467,7 +470,11 @@ pub fn parse_tokens(tokens: Vec<Token<'_>>, mark: &mut dyn FnMut(usize, NameRole
                 });
             }
             "module" | "type" | "interface" | "enum" | "struct"
-                if next.is_some_and(|t| t.kind == Kind::Word) =>
+                if next.is_some_and(|t| t.kind == Kind::Word)
+                    && !(p.cur().text == "module"
+                        && next.is_some_and(|t| t.text == "params")
+                        && p.tokens.get(p.i + 2).is_some_and(|t| t.text == "(")
+                        && p.tokens.get(p.i + 3).is_some_and(|t| t.kind == Kind::Word)) =>
             {
                 let keyword = p.bump();
                 (p.mark)(keyword.span.start, NameRole::Keyword);
@@ -501,7 +508,7 @@ pub fn parse_tokens(tokens: Vec<Token<'_>>, mark: &mut dyn FnMut(usize, NameRole
                 }
                 type_names.insert(name.clone(), key.span.clone());
                 if keyword.text == "module" {
-                    let form = p.config_module()?;
+                    let form = p.config_module(false)?;
                     config_modules.insert(
                         name,
                         Expr {
@@ -852,7 +859,23 @@ impl<'a> Parser<'a, '_> {
         })
     }
     fn annotation(&mut self, context: TypeContext) -> Result<Annotation> {
-        let lhs = self.intersection(context)?;
+        let first = self.intersection(context)?;
+        let lhs = if self.take("|") {
+            let start = first.span.start;
+            let mut parts = vec![first];
+            loop {
+                parts.push(self.intersection(context)?);
+                if !self.take("|") {
+                    break;
+                }
+            }
+            Annotation {
+                span: start..self.tokens[self.i - 1].span.end,
+                form: TypeForm::Union(parts),
+            }
+        } else {
+            first
+        };
         if self.take("->") {
             let rhs = self.annotation(context)?;
             return Ok(Annotation {
@@ -887,7 +910,11 @@ impl<'a> Parser<'a, '_> {
                 "declare record fields in an interface. A type alias can refer to it by name",
             ));
         }
-        let form = if self.cur().text == "dyn" {
+        let form = if self.take("(") {
+            let inner = self.annotation(context)?;
+            self.expect(")")?;
+            inner.form
+        } else if self.cur().text == "dyn" {
             let keyword = self.bump();
             (self.mark)(keyword.span.start, NameRole::Keyword);
             TypeForm::View(Box::new(self.type_atom(TypeContext::Contract)?))
@@ -1120,8 +1147,12 @@ impl<'a> Parser<'a, '_> {
         let mut methods = Vec::new();
         let mut method_names = BTreeSet::new();
         let mut keys = BTreeSet::<Vec<String>>::new();
+        let first = self.i;
         while !self.take("}") {
             let span = self.cur().span.clone();
+            if statements.is_some() && self.i != first {
+                (self.mark)(span.start, NameRole::ModuleItemStart);
+            }
             if let Some(stmts) = statements.as_deref_mut()
                 && self
                     .tokens
@@ -1133,10 +1164,10 @@ impl<'a> Parser<'a, '_> {
                     continue;
                 }
                 if self.cur().text == "contribute" {
-                    self.keyword("contribute")?;
+                    self.expect_marked("contribute", NameRole::Keyword)?;
                     let family = self.named_key(NameRole::Type)?;
                     let start = self.cur().span.start;
-                    let form = self.config_module()?;
+                    let form = self.config_module(true)?;
                     stmts.contributions.push((
                         family,
                         Expr {
@@ -1264,29 +1295,29 @@ impl<'a> Parser<'a, '_> {
             methods,
         }))
     }
-    fn keyword(&mut self, word: &str) -> Result<()> {
+    fn expect_marked(&mut self, token: &str, role: NameRole) -> Result<()> {
         let start = self.cur().span.start;
-        self.expect(word)?;
-        (self.mark)(start, NameRole::Keyword);
+        self.expect(token)?;
+        (self.mark)(start, role);
         Ok(())
     }
 
     fn family(&mut self) -> Result<Family> {
-        self.keyword("family")?;
+        self.expect_marked("family", NameRole::FamilyKeyword)?;
         let name = self.named_key(NameRole::Type)?;
         let parent = if self.cur().text == "within" {
-            self.keyword("within")?;
+            self.expect_marked("within", NameRole::FamilyKeyword)?;
             Some(self.named_key(NameRole::Type)?)
         } else {
             None
         };
-        self.keyword("params")?;
+        self.expect_marked("params", NameRole::FamilyKeyword)?;
         self.expect("(")?;
         let parameter = self.named_key(NameRole::Parameter)?;
         self.expect(":")?;
         let ty = self.annotation(TypeContext::Annotation)?;
         self.expect(")")?;
-        self.keyword("for")?;
+        self.expect_marked("for", NameRole::FamilyKeyword)?;
         self.expect("(")?;
         let key = self.named_key(NameRole::Parameter)?;
         self.expect(",")?;
@@ -1298,9 +1329,9 @@ impl<'a> Parser<'a, '_> {
             ));
         }
         self.expect(")")?;
-        self.keyword("in")?;
+        self.expect_marked("in", NameRole::FamilyKeyword)?;
         let source = self.expr()?;
-        self.keyword("at")?;
+        self.expect_marked("at", NameRole::FamilyKeyword)?;
         let mut destination = vec![self.key()?];
         while self.take(".") {
             destination.push(self.key()?);
@@ -1317,18 +1348,18 @@ impl<'a> Parser<'a, '_> {
         }
         self.expect("]")?;
         let entrypoint = if self.cur().text == "entrypoint" {
-            self.keyword("entrypoint")?;
+            self.expect_marked("entrypoint", NameRole::FamilyKeyword)?;
             Some(self.expr()?)
         } else {
             None
         };
         let evaluator = if self.cur().text == "using" {
-            self.keyword("using")?;
+            self.expect_marked("using", NameRole::FamilyKeyword)?;
             Some(self.expr()?)
         } else {
             None
         };
-        self.expect(";")?;
+        self.expect_marked(";", NameRole::FamilyEnd)?;
         Ok(Family {
             name,
             parent,
@@ -1341,12 +1372,14 @@ impl<'a> Parser<'a, '_> {
         })
     }
 
-    fn config_module(&mut self) -> Result<Form> {
+    fn config_module(&mut self, contribution: bool) -> Result<Form> {
+        let header = self.cur().span.start;
+        let mut names = BTreeSet::new();
         let (pattern, contract) = if self.take("(") {
             if self.cur().text != "{" {
                 return Err(self.error("expected a module argument pattern"));
             }
-            let LambdaParam::Pattern(p) = self.lambda_param(&mut BTreeSet::new())? else {
+            let LambdaParam::Pattern(p) = self.lambda_param(&mut names)? else {
                 unreachable!()
             };
             let contract = if self.take(":") {
@@ -1366,6 +1399,26 @@ impl<'a> Parser<'a, '_> {
                 None,
             )
         };
+        let mut params = Vec::new();
+        if self.cur().text == "params" {
+            self.expect_marked("params", NameRole::Keyword)?;
+            self.expect("(")?;
+            loop {
+                let key = self.param_key(&mut names)?;
+                let annotation = self.param_annotation()?;
+                if !contribution && annotation.is_none() {
+                    return Err(Error::at(
+                        key.span,
+                        "declare the type of this module's family parameter",
+                    ));
+                }
+                params.push(Parameter { key, annotation });
+                if !self.take(",") || self.cur().text == ")" {
+                    break;
+                }
+            }
+            self.expect(")")?;
+        }
         let start = self.cur().span.start;
         self.expect("{")?;
         let mut statements = ModuleStatements::default();
@@ -1379,6 +1432,11 @@ impl<'a> Parser<'a, '_> {
                 "a module body contains option definitions, not methods",
             ));
         }
+        let freeform = record
+            .fields
+            .iter()
+            .position(|(ks, _)| ks.len() == 1 && ks[0].name == "freeformType")
+            .map(|i| record.fields.remove(i).1);
         let explicit = record
             .fields
             .iter()
@@ -1401,12 +1459,15 @@ impl<'a> Parser<'a, '_> {
             }
         }
         Ok(Form::Module(Box::new(ConfigModule {
+            span: header..span.end,
+            params,
             pattern,
             contract,
             families: statements.families,
             contributions: statements.contributions,
             imports: statements.imports,
             discoveries: statements.discoveries,
+            freeform,
             options,
             config: config.unwrap_or(Expr {
                 form: Form::Record(record),
@@ -1675,15 +1736,18 @@ impl<'a> Parser<'a, '_> {
                 }),
             )
         } else if self.cur().text == "module"
-            && (self.tokens.get(self.i + 1).is_some_and(|t| t.text == "{")
+            && (self
+                .tokens
+                .get(self.i + 1)
+                .is_some_and(|t| matches!(t.text, "{" | "params"))
                 || self.tokens.get(self.i + 1).is_some_and(|t| t.text == "(")
                     && self.closes[self.i + 1]
                         .and_then(|end| self.tokens.get(end + 1))
-                        .is_some_and(|t| t.text == "{"))
+                        .is_some_and(|t| matches!(t.text, "{" | "params")))
         {
             let token = self.bump();
             (self.mark)(token.span.start, NameRole::Keyword);
-            self.config_module()?
+            self.config_module(false)?
         } else if matches!(self.cur().text, "pkg" | "input")
             && self.tokens.get(self.i + 1).is_some_and(|t| t.text == "::")
         {

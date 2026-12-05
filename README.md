@@ -64,12 +64,15 @@ options: dyn Options => {
 }
 ```
 
-- **Types.** Use `Bool`, `Int` (signed 64-bit), `Float` (64-bit floating point), `String`, `Path`, `Dyn`,
+- **Types.** Use `Bool`, `Int` (signed 64-bit), `Float` (64-bit floating point), `String`, `Path`, `Package`, `Dyn`,
   `List<T>`, `Attrs<T>` (string keys with values of type `T`), and structural records. A record annotation describes required
   fields and accepts extra fields. Declare named record shapes with `interface`.
   Use `type` to alias existing types, as in `type Port = Int;`,
   `type Hosts = List<Host>;`, or `type View = dyn Named & dyn Ports;`. Aliases are
   file-local and can refer to later declarations.
+- **Untagged unions.** `type GitScalar = String | Bool | Int;` accepts each of those Nix values directly.
+  `List<GitScalar>` can mix them. `List<String> | List<Int>` requires a homogeneous list.
+  A field read must work on every alternative. Use `value as String` to narrow a union with a runtime check.
 - **Values.** Write fields as `field: value` and separate them with commas.
   `{ host }` is shorthand for `{ host: host }`. Records support dotted and
   quoted keys. Select a computed string key with `den.hosts.${system}.${hostName}`.
@@ -352,6 +355,31 @@ a base module and argument contract to each named home. Both constructors also
 accept `specialArgs`. `DeferredModule` stores module contributions for later
 selection.
 
+A module can declare a freeform attribute set alongside named options.
+
+```yax
+module Settings({ lib, ... }) {
+  freeformType: lib.types.attrsOf(lib.types.json),
+
+  options: { enable: Opt::new(Bool {}) },
+
+  config: {
+    enable: true,
+    theme.palette: ["#202020", "#eeeeee"],
+    theme.contrast: 1.25,
+  },
+}
+```
+
+Here `enable` requires a Boolean. Other top-level keys accept recursive `Json`
+values, including nulls, scalars, paths, lists and records. Use
+`lib.types.attrsOf(lib.types.anything)` for unrestricted values.
+The checker also recognizes `pkgs.formats.json({}).type` in option declarations.
+When consuming a pinned Nix submodule, Yax uses its declared options and its
+freeform element type. A freeform plugin setting needs a per-key declaration
+only if you want a narrower contract for that key. Freeform values with opaque
+Nix types retain their runtime checks.
+
 Run `yax check examples/modules --module pkg::root::Configuration` to check a
 specific evaluation. Yax combines declarations and reads at each destination.
 A standalone leaf can retain requirements until a root selects it. For a foreign
@@ -363,6 +391,29 @@ The [modules example](examples/modules) defines Alice's and Bob's homes in
 separate contributions. The flake check evaluates the exported module with
 Nixpkgs and checks the merged values.
 
+### Checking a foreign module evaluator
+
+Use `evalModulesWith(evaluator, { modules: [Editor], ... })` when a library
+accepts a module list and exposes the resulting `.options`. The checker
+resolves the evaluator from locked inputs or a local import, then checks each
+native module against that evaluation's options. Supply a literal module list
+and evaluator arguments that can be resolved during checking. At runtime the
+call returns the evaluator's original result.
+
+The [Nixvim example](examples/nixvim/package.yax) evaluates one editor with
+`inputs.nixvim.lib.evalNixvim`. Its standalone package and Home Manager module
+share the resulting `.config.build.package`. Run `yax check examples/nixvim`
+to try it, or build it with `nix build "$(yax flake-ref examples/nixvim)"`.
+
+For `home.packages: [pkgs.sdrpp]`, the checker resolves the referenced
+attribute in the evaluator's package set and checks it against `List<Package>`.
+Package contracts accept derivations and store paths. Nix retains the upstream
+merge and validation rules. Nested Nix `either` options produce Yax unions.
+String literals assigned to a `strMatching` option such as
+`networking.hostName` go through its pinned predicate during checking.
+A computed string goes through that predicate during Nix evaluation. Hovering
+an option with a known checking context shows its upstream pattern.
+
 ### Parameterized module families
 
 A family gives each entry in a typed attribute set its own module evaluation.
@@ -371,8 +422,10 @@ Inside each system it uses the host's accounts twice, once for NixOS account
 definitions and once for Home Manager configurations.
 
 ```yax
-family Homes within Systems params(user: User)
-  for (login, user) in host.users at "home-manager".users[login]
+family Homes within Systems
+  params(user: User)
+  for (login, user) in host.users
+  at "home-manager".users[login]
   entrypoint user.entrypoint;
 ```
 
@@ -386,6 +439,28 @@ struct User { userName: String, entrypoint: Module }
 manuel: User { userName: "manuel", entrypoint: pkg::users::Manuel },
 guest: User { userName: "guest", entrypoint: pkg::users::Guest },
 ```
+
+A contribution can use both the inventory row and Home Manager’s module
+arguments. Here `params(user)` binds the row, and the argument pattern requests
+`osConfig` from Home Manager.
+
+```yax
+contribute Homes({ osConfig, ... }) params(user) {
+  home.sessionVariables.FLEET_ACCOUNT: "${user.userName}@${osConfig.networking.hostName}",
+}
+```
+
+`contribute Accounts` gets the module arguments for the NixOS account at
+`users.users[login]`. In `contribute Homes`, `config` is that user's Home
+Manager configuration, so `config.home.username` reads the effective login.
+Bind `lib` or `pkgs` in the same pattern for Home Manager's library or package
+set. Both families can request `params(host, user)`. The checker infers their
+types from the family declarations. A separately declared entrypoint or imported
+module spells out its requirements, for example `module Guest params(user: User)`.
+Each family that selects it must supply a compatible `user`. Family parameters
+stay in Yax scope and do not populate Nix’s `_module.args`.
+Names supplied through `home-manager.extraSpecialArgs` are available directly
+in `Homes` too.
 
 Manuel’s module imports Tyrian and Zathura. Zathura can read the Boolean that
 Tyrian declares. Guest’s module enables Git. A write to the Tyrian option in

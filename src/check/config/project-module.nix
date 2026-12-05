@@ -1,20 +1,23 @@
-# View a selected import graph in the current family evaluation. The original
-# module key deduplicates settings shared with ordinary imports. Each projection
-# also has a key so diamonds and repeated ancestor requests traverse it once.
-families:
+# sourceParams belongs to the selected module. A contribution lifted from a
+# child into its parent receives targetParams from that parent's inventory row.
+families: sourceParams: targetParams: family: local:
 let
-  project = family: local: native:
-    args@{ config, ... }:
+  project = value: args@{ config, ... }:
     let
+      native = if builtins.isAttrs value && value._type or null == "yax-family-module"
+        then value.__yaxBind sourceParams else value;
       supplied = builtins.mapAttrs
         (name: _: args.${name} or config._module.args.${name})
         (builtins.functionArgs native);
       spec = native (args // supplied // { "yax/families" = families; });
-      settings = { inherit (spec) options config; imports = spec.foreign; }
-        // (if spec ? key then { inherit (spec) key; } else {});
-    in {
-      imports = map (project family local) spec.native
-        ++ (spec.slots.${family} or [])
+      settings = { inherit (spec) options config; imports = map (e: e.value) (builtins.filter (e: !e.native) spec.edges); }
+        // builtins.intersectAttrs { key = null; freeformType = null; } spec;
+    in if family == null then settings // {
+      imports = map (e: if e.native then project e.value else e.value) spec.edges;
+    }
+    else {
+      imports = map (e: project e.value) (builtins.filter (e: e.native) spec.edges)
+        ++ map (slot: slot targetParams) (spec.slots.${family} or [])
         ++ (if local then [ settings ] else []);
     } // (if spec ? key then {
       key = spec.key + (if local then ":entry:" else ":ancestor:") + family;

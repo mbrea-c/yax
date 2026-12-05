@@ -24,12 +24,19 @@ struct Instance {
     writes: Vec<(Node, Write)>,
     children: BTreeMap<OptionPath, Instance>,
     families: Vec<FamilyInstance>,
+    freeform: Option<Type>,
+    reads: BTreeSet<OptionPath>,
+    deferred_types: BTreeMap<OptionPath, foreign::Demand>,
+    freeform_paths: BTreeSet<OptionPath>,
     typed_options: BTreeMap<OptionPath, Type>,
     schema: Option<foreign::Schema>,
+    pkgs: Option<Type>,
     applied: BTreeSet<OptionPath>,
     foreign_types: BTreeSet<OptionPath>,
+    patterns: BTreeMap<OptionPath, String>,
     alternatives: BTreeMap<OptionPath, Vec<Type>>,
     family: bool,
+    params: Option<Types>,
     evaluated_output: bool,
     templates: BTreeMap<(OptionPath, String), Instance>,
     projected: BTreeMap<Node, BTreeSet<String>>,
@@ -101,13 +108,48 @@ impl Project<'_> {
             .and_then(|f| f.evaluator.as_ref())
             .map(|e| foreign::Schema::new(&root.0, e.clone()));
         let mut instance = Instance {
+            // A module value can still be selected by a family. A concrete
+            // evaluator call has no enclosing inventory row.
+            params: schema.is_some().then(Types::new),
             schema,
             partial,
             ..Default::default()
         };
         instance.modules.push((root.clone(), None));
         self.collect_instance(&mut instance, &[], &mut BTreeSet::new())?;
-        self.check_instance(&instance, &[], report_path, report, &mut Checked::default())
+        self.check_instance(
+            &mut instance,
+            &[],
+            report_path,
+            report,
+            &mut Checked::default(),
+        )
+    }
+
+    // Nix instantiates option base modules directly, even at a family
+    // destination. Only a Yax contribution or entrypoint binds a row.
+    fn check_base_modules(&self, bases: &[Option<Node>]) -> Result<(), Diagnostic> {
+        let mut pending: Vec<_> = bases.iter().flatten().collect();
+        let mut visited = BTreeSet::new();
+        while let Some(node) = pending.pop() {
+            if !visited.insert(node) {
+                continue;
+            }
+            let Some(facts) = self.facts.get(node) else {
+                continue;
+            };
+            if let Some(name) = facts.params.first() {
+                return Err(self.diagnostic(node, &(node.1..node.1), format!(
+                    "base module requires family parameter {name}; request it in a family contribution or entrypoint")));
+            }
+            pending.extend(
+                facts
+                    .imports
+                    .iter()
+                    .filter_map(|(target, _)| target.as_ref()),
+            );
+        }
+        Ok(())
     }
 
     fn collect_instance(
@@ -170,6 +212,18 @@ impl Project<'_> {
                         ),
                     ));
                 }
+                if let Some(ty) = &facts.freeform
+                    && instance
+                        .freeform
+                        .replace(ty.clone())
+                        .is_some_and(|prior| prior != *ty)
+                {
+                    return Err(self.diagnostic(
+                        &node,
+                        &facts.span,
+                        format!("incompatible freeform types at {}", prefix.join(".")),
+                    ));
+                }
                 for (path, ty) in &facts.typed_options {
                     if instance
                         .typed_options
@@ -184,6 +238,7 @@ impl Project<'_> {
                     }
                 }
                 for (path, schema) in &facts.destinations {
+                    self.check_base_modules(&schema.bases)?;
                     let dest = instance.destinations.entry(path.clone()).or_default();
                     if dest.args.is_some() && schema.args.is_some() && dest.args != schema.args {
                         return Err(self.diagnostic(
@@ -260,7 +315,31 @@ impl Project<'_> {
                 }
             }
         }
+        instance.reads.extend(
+            instance
+                .modules
+                .iter()
+                .flat_map(|(n, _)| self.facts[n].reads.iter().cloned()),
+        );
         self.collect_families(instance, prefix)?;
+        if let Some(ty) = &instance.freeform {
+            let declared: BTreeSet<_> = instance
+                .policies
+                .keys()
+                .filter_map(|p| p.first().cloned())
+                .collect();
+            let keys = instance
+                .writes
+                .iter()
+                .map(|(_, w)| &w.path)
+                .chain(&instance.reads);
+            for key in keys
+                .filter_map(|p| p.first())
+                .filter(|k| !declared.contains(*k) && k.as_str() != "_module")
+            {
+                instance.typed_options.insert(vec![key.clone()], ty.clone());
+            }
+        }
         let deferred = instance.deferred_selections();
         // Resolve reads of deferred options in the writer's scope, before a dotted
         // definition crosses into a different instance with its own config.
@@ -291,7 +370,10 @@ impl Project<'_> {
                     .children
                     .entry(write.path[..i].to_vec())
                     .or_insert_with(|| {
-                        let mut child = Instance::default();
+                        let mut child = Instance {
+                            params: Some(Types::new()),
+                            ..Default::default()
+                        };
                         if let Some((len, _)) = policy
                             && instance.foreign_destinations.contains(&write.path[..len])
                         {
@@ -332,6 +414,32 @@ impl Project<'_> {
             }
         }
         instance.writes = local;
+        // A parent module can read a submodule without writing anything there.
+        // Inspect the same child schema for those reads as for routed writes.
+        for read in &instance.reads {
+            let Some(n) =
+                (1..read.len()).find(|n| instance.foreign_destinations.contains(&read[..*n]))
+            else {
+                continue;
+            };
+            let keyed = instance.policies[&read[..n]] == Some(Policy::AttrsOfSubmodules);
+            let boundary = n + usize::from(keyed);
+            if read.len() > boundary {
+                let child = instance
+                    .children
+                    .entry(read[..boundary].to_vec())
+                    .or_insert_with(|| Instance {
+                        params: Some(Types::new()),
+                        partial: instance.partial,
+                        schema: instance
+                            .schema
+                            .as_ref()
+                            .map(|s| s.child(&read[..n].to_vec())),
+                        ..Default::default()
+                    });
+                child.reads.insert(read[boundary..].to_vec());
+            }
+        }
         // A literal key may or may not occur in a runtime inventory. Its own
         // definitions must work alone and when the family is instantiated there.
         for (key, child) in &instance.children {
@@ -368,7 +476,7 @@ impl Project<'_> {
 
     fn check_instance(
         &mut self,
-        instance: &Instance,
+        instance: &mut Instance,
         prefix: &[String],
         report_path: &Path,
         report: &mut ReportType<'_>,
@@ -377,6 +485,21 @@ impl Project<'_> {
         let config = instance.readable();
         for (node, args) in &instance.modules {
             self.pending_modules.remove(node);
+            if let Some(read) = self.facts[node].reads.iter().find(|p| {
+                (1..=p.len()).any(|n| {
+                    instance.alternatives.contains_key(&p[..n])
+                        && !instance.freeform_paths.contains(&p[..n])
+                })
+            }) {
+                return Err(self.diagnostic(
+                    node,
+                    &(node.1..node.1),
+                    format!(
+                        "cannot certify a read of {} with an unsupported Nix type alternative",
+                        dotted(prefix, read)
+                    ),
+                ));
+            }
             if instance.family {
                 let facts = &self.facts[node];
                 if let Some(p) = facts
@@ -413,8 +536,11 @@ impl Project<'_> {
                 .unwrap_or_default();
             if outer.is_empty()
                 && facts.families.is_empty()
+                && (facts.params.is_empty() || instance.params.is_none())
                 && (facts.requested.is_empty()
-                    || (!facts.requested.contains("config") && args.is_none()))
+                    || (!facts.requested.contains("config")
+                        && args.is_none()
+                        && !(facts.requested.contains("pkgs") && instance.pkgs.is_some())))
             {
                 checked
                     .facts
@@ -424,7 +550,9 @@ impl Project<'_> {
                 continue;
             }
             let spec = Specialization {
+                params: instance.params.clone(),
                 args: args.clone(),
+                pkgs: instance.pkgs.clone(),
                 config: Some(instance.config_for(&config, &self.facts[node], args.as_ref())),
             };
             let text = crate::modules::source(self.buffers, &node.0)
@@ -441,6 +569,15 @@ impl Project<'_> {
             } else {
                 outer
             };
+            // Each specialization rechecks the entire file. Only publish types
+            // for this module; sibling and nested modules have their own scopes.
+            let module_span = facts.span.clone();
+            let nested: Vec<_> = self
+                .facts
+                .range((node.0.clone(), module_span.start)..(node.0.clone(), module_span.end))
+                .filter(|(_, f)| f.parent == Some(node.1))
+                .map(|(_, f)| f.span.clone())
+                .collect();
             for mut scope in scopes {
                 scope.insert(node.1, spec.clone());
                 let compiled = self
@@ -450,7 +587,11 @@ impl Project<'_> {
                         &output,
                         &text,
                         &mut |s, t| {
-                            if report_path == node.0 {
+                            let contains = |span: &Span| span.start <= s.start && s.end <= span.end;
+                            if report_path == node.0
+                                && contains(&module_span)
+                                && !nested.iter().any(contains)
+                            {
                                 report(s, t);
                             }
                         },
@@ -478,8 +619,22 @@ impl Project<'_> {
                 checked.scopes.entry(node.clone()).or_default().push(scope);
             }
         }
+        self.refine_foreign_writes(instance, checked)?;
+        let mut grouped = BTreeMap::<_, Vec<_>>::new();
         for (node, write) in &instance.writes {
             let name = dotted(prefix, &write.path);
+            if report_path == node.0
+                && let Some(pattern) = instance.patterns.get(&write.path)
+            {
+                for span in std::iter::once(&write.span)
+                    .chain(self.facts[node].key_spans.get(&write.origin))
+                {
+                    self.hover_patterns
+                        .entry((node.0.clone(), span.start, span.end))
+                        .or_default()
+                        .insert(pattern.clone());
+                }
+            }
             if (instance.family || instance.schema.is_some() || !instance.templates.is_empty())
                 && (write.path.is_empty()
                     || instance.policies.get(&write.path) == Some(&Some(Policy::AttrsOfSubmodules)))
@@ -492,10 +647,9 @@ impl Project<'_> {
             {
                 let mut expected = ty.clone();
                 for key in &write.path[len..] {
-                    expected = crate::check::selected_field(&expected, Some(key), &write.span)
-                        .map_err(|e| {
-                            self.diagnostic(node, &write.span, format!("{name}: {}", e.message))
-                        })?;
+                    expected = write_field(&expected, key, &write.span).map_err(|e| {
+                        self.diagnostic(node, &write.span, format!("{name}: {}", e.message))
+                    })?;
                 }
                 let actuals = checked
                     .facts
@@ -507,13 +661,19 @@ impl Project<'_> {
                     .map(|w| &w.ty)
                     .chain(std::iter::once(&write.ty));
                 for actual in actuals {
+                    if len < write.path.len()
+                        && !instance.alternatives.contains_key(&write.path[..len])
+                    {
+                        grouped
+                            .entry((node, &write.path[..len]))
+                            .or_default()
+                            .push((&write.path[len..], actual, &write.span));
+                    }
                     if let Some(choices) = instance.alternatives.get(&write.path[..len]) {
                         let fits = choices.iter().any(|choice| {
                             let mut t = choice.clone();
                             for key in &write.path[len..] {
-                                let Ok(next) =
-                                    crate::check::selected_field(&t, Some(key), &write.span)
-                                else {
+                                let Ok(next) = write_field(&t, key, &write.span) else {
                                     return false;
                                 };
                                 t = next;
@@ -621,21 +781,70 @@ impl Project<'_> {
                     .insert(format!("unchecked option {name} (foreign module)"));
             }
         }
+        for ((node, path), writes) in grouped {
+            let ty = &instance.typed_options[path];
+            if !consistent_writes(ty, &writes, instance.foreign_types.contains(path)) {
+                return Err(self.diagnostic(
+                    node,
+                    writes[0].2,
+                    format!(
+                        "definitions of {} do not fit a single alternative of {ty}",
+                        dotted(prefix, path)
+                    ),
+                ));
+            }
+        }
         for (key, child) in instance
             .children
-            .iter()
-            .chain(instance.overlaps.iter().map(|(k, v)| (k, v)))
+            .iter_mut()
+            .chain(instance.overlaps.iter_mut().map(|(k, v)| (&*k, v)))
         {
             let dest: Vec<_> = prefix.iter().chain(key).cloned().collect();
             self.check_instance(child, &dest, report_path, report, &mut checked.clone())?;
         }
-        for ((path, name), child) in &instance.templates {
+        for ((path, name), child) in &mut instance.templates {
             let mut dest: Vec<_> = prefix.iter().chain(path).cloned().collect();
             dest.push(format!("<{name}>"));
             self.check_instance(child, &dest, report_path, report, &mut checked.clone())?;
         }
         Ok(())
     }
+}
+
+// Sibling writes in a single definition must agree on each union branch.
+fn consistent_writes(ty: &Type, writes: &[(&[String], &Type, &Span)], foreign: bool) -> bool {
+    if let Type::Union(parts) = ty {
+        return parts.iter().any(|p| consistent_writes(p, writes, foreign));
+    }
+    let mut children = BTreeMap::<_, Vec<_>>::new();
+    for &(path, value, span) in writes {
+        if let Some((key, tail)) = path.split_first() {
+            children.entry(key).or_default().push((tail, value, span));
+        } else if !(accepts(ty, value) || foreign && foreign::accepts_path_string(ty, value)) {
+            return false;
+        }
+    }
+    children.into_iter().all(|(key, ws)| {
+        write_field(ty, key, ws[0].2).is_ok_and(|field| consistent_writes(&field, &ws, foreign))
+    })
+}
+
+// A dotted definition selects the record-shaped branches of an either option.
+// A read, in contrast, must be valid on every branch (selected_field).
+fn write_field(ty: &Type, key: &str, span: &Span) -> crate::syntax::Result<Type> {
+    if ty == &Type::Json {
+        return Ok(Type::Json);
+    }
+    if let Type::Union(parts) = ty {
+        let fields: Vec<_> = parts
+            .iter()
+            .filter_map(|p| write_field(p, key, span).ok())
+            .collect();
+        if !fields.is_empty() {
+            return Ok(Type::union(fields));
+        }
+    }
+    crate::check::selected_field(ty, Some(key), span)
 }
 
 fn common_type(a: &Type, b: &Type) -> Option<Type> {
@@ -762,6 +971,9 @@ impl Instance {
         }
         for (path, ty) in common {
             insert(&mut result, path, Type::Attrs(Box::new(ty)));
+        }
+        if let (Some(ty), Type::Record(fields)) = (&self.freeform, &result) {
+            return Type::Observed(Box::new(Type::Attrs(Box::new(ty.clone()))), fields.clone());
         }
         result
     }

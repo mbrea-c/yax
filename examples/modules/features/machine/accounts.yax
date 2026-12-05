@@ -1,13 +1,16 @@
 pub module pkg::machine::Accounts {
   import modules [pkg::schema::Shared];
+
   homes.alice: module {
     options: {
       banner: Opt::new(Lines {}),
       greeting: Opt::new(Lines {}),
     },
   },
+
   homes.bob: module {
     options: { banner: Opt::new(Lines {}) },
+
     config: { banner: "Welcome, Bob" },
   },
 }

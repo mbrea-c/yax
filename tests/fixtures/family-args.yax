@@ -1,0 +1,23 @@
+interface Native extends Module<Dyn> { user: String }
+
+module Root {
+  family Homes
+    params(user: Int)
+    for (key, user) in { alice: 42 }
+    at homes[key];
+
+  contribute Homes({ user, ... }) {
+    options: { native: Opt::new(Str {}) },
+    config: { native: user },
+  }
+
+  contribute Homes params(user) {
+    options: { row: Opt::new(Int {}) },
+    config: { row: user },
+  }
+
+  options: {
+    homes: Opt::new(AttrsOfSubmodules<Native> { specialArgs: { user: "module arg" } }),
+  },
+}
+Root

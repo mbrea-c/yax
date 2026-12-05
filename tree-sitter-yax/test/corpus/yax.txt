@@ -733,3 +733,82 @@ pkg::shell::Root
     (module_reference
       (identifier))
     (identifier)))
+
+==================
+Family parameters and destination module arguments
+==================
+
+module Guest({ config, ... }) params(user: User) {
+  contribute Homes({ osConfig, ... }) params(host, user) {}
+}
+module params(login: String) {}
+
+---
+
+(source_file
+  (config_module_declaration
+    (identifier)
+    (module_header
+      (pattern_parameter
+        (pattern
+          (pattern_field
+            (parameter
+              (identifier))))))
+    (module_params
+      (identifier)
+      (type_name
+        (identifier)))
+    (module_body
+      (family_contribution
+        (identifier)
+        (module_header
+          (pattern_parameter
+            (pattern
+              (pattern_field
+                (parameter
+                  (identifier))))))
+        (contribution_params
+          (parameter
+            (identifier))
+          (parameter
+            (identifier)))
+        (module_body))))
+  (module_expression
+    (module_params
+      (identifier)
+      (type_name
+        (identifier)))
+    (module_body)))
+
+==================
+Union precedence in aliases and typed parameters
+==================
+
+type F = String | Bool -> List<Package>;
+(xs: List<Int | Bool>) => xs
+
+---
+
+(source_file
+  (type_alias
+    (identifier)
+    (function_type
+      (union_type
+        (type_name
+          (identifier))
+        (type_name
+          (identifier)))
+      (list_type
+        (type_name
+          (identifier)))))
+  (lambda
+    (parameters
+      (parameter
+        (identifier)
+        (list_type
+          (union_type
+            (type_name
+              (identifier))
+            (type_name
+              (identifier))))))
+    (identifier)))

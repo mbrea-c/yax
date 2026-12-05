@@ -1,0 +1,23 @@
+module Settings({ lib, pkgs, ... }) {
+  freeformType: lib.types.attrsOf(pkgs.formats.json({}).type),
+
+  options: {
+    enable: Opt::new(Bool {}),
+    settings: lib.mkOption({
+      type: lib.types.attrsOf(pkgs.formats.json({}).type),
+      default: {},
+    }),
+  },
+}
+
+module Root {
+  import modules [Settings];
+
+  config: {
+    enable: true,
+    theme.contrast: 1.25,
+    settings.theme.palette: ["grey", null, { bold: true }, [2]],
+  },
+}
+
+Root

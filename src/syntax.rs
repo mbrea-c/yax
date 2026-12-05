@@ -48,6 +48,11 @@ pub enum Type {
     Bool,
     String,
     Path,
+    Package,
+    Json,
+    // A foreign value with types known for the fields used by this evaluation.
+    Observed(Box<Type>, BTreeMap<String, Type>),
+    Union(Vec<Type>),
     Dyn,
     List(Box<Type>),
     Attrs(Box<Type>),
@@ -125,11 +130,31 @@ fn display_parameters(ids: &[String], body: &Type) -> String {
 }
 
 impl Type {
+    pub(crate) fn union(parts: impl IntoIterator<Item = Type>) -> Self {
+        let mut members = Vec::new();
+        for part in parts {
+            let alternatives = match part {
+                Type::Union(xs) => xs,
+                t => vec![t],
+            };
+            for t in alternatives {
+                if !members.contains(&t) {
+                    members.push(t);
+                }
+            }
+        }
+        if members.len() == 1 {
+            members.pop().unwrap()
+        } else {
+            Self::Union(members)
+        }
+    }
     pub fn allows_unbound(&self) -> bool {
         !matches!(
             self,
             Self::Dyn
                 | Self::View(..)
+                | Self::Union(_)
                 | Self::Intersection(..)
                 | Self::Contract(..)
                 | Self::OpenRecord(..)
@@ -150,6 +175,14 @@ impl fmt::Display for Type {
             Self::Bound(p, _) => f.write_str(parameter_name(p)),
             Self::View(name, _) => write!(f, "dyn {name}"),
             Self::Enum(ty) => f.write_str(&ty.name),
+            Self::Observed(base, _) => write!(f, "{base}"),
+            Self::Union(parts) => f.write_str(
+                &parts
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" | "),
+            ),
             Self::Intersection(parts, _) => f.write_str(
                 &parts
                     .iter()
@@ -247,6 +280,7 @@ pub enum TypeForm {
     Value(Box<Annotation>),
     Unit,
     Function(Box<Annotation>, Box<Annotation>),
+    Union(Vec<Annotation>),
     Intersection(Vec<Annotation>),
     Merge(Vec<Annotation>),
     List(Box<Annotation>),
@@ -457,12 +491,15 @@ pub struct Family {
 
 #[derive(Clone, Debug)]
 pub struct ConfigModule {
+    pub span: Span,
+    pub params: Vec<Parameter>,
     pub families: Vec<Family>,
     pub contributions: Vec<(AttributeKey, Expr)>,
     pub pattern: Pattern,
     pub contract: Option<Annotation>,
     pub imports: Vec<Expr>,
     pub discoveries: Vec<(String, Span)>,
+    pub freeform: Option<Expr>,
     pub options: Option<Expr>,
     pub config: Expr,
 }
@@ -496,6 +533,7 @@ impl ConfigModule {
         self.imports
             .iter()
             .chain(self.contributions.iter().map(|(_, body)| body))
+            .chain(self.freeform.iter())
             .chain(self.options.iter())
             .chain(std::iter::once(&self.config))
             .chain(
