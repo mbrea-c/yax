@@ -4,15 +4,22 @@ use serde_json::Value;
 
 #[derive(Clone, Default, PartialEq, serde::Serialize)]
 pub(super) struct Demand {
+    data: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     attrs: Option<Box<Self>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     list: Option<Box<Self>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    fields: BTreeMap<String, Self>,
 }
 
 impl Demand {
     fn observe(&mut self, path: &[String], ty: &Type) {
-        if let Some((_, tail)) = path.split_first() {
+        if let Some((key, tail)) = path.split_first() {
+            self.fields
+                .entry(key.clone())
+                .or_default()
+                .observe(tail, ty);
             self.attrs
                 .get_or_insert_with(Default::default)
                 .observe(tail, ty);
@@ -29,7 +36,11 @@ impl Demand {
             }
             Type::Record(fields) | Type::OpenRecord(fields) => {
                 let item = self.attrs.get_or_insert_with(Default::default);
-                for field in fields.values() {
+                for (name, field) in fields {
+                    self.fields
+                        .entry(name.clone())
+                        .or_default()
+                        .observe(&[], field);
                     item.observe(&[], field);
                 }
             }
@@ -56,6 +67,18 @@ impl Demand {
 // A frontier in the projection is a gradual read. Before checking writes we
 // expand it if specialization revealed additional list or dictionary layers.
 fn decoded(v: &Value, open: bool, deferred: &mut bool) -> Option<Type> {
+    if let Some(fields) = v.get("moduleFields").and_then(Value::as_object) {
+        *deferred = true;
+        let fields = fields
+            .iter()
+            .map(|(key, value)| Some((key.clone(), decoded(value, open, deferred)?)))
+            .collect::<Option<Types>>()?;
+        return Some(Type::Pattern {
+            optional: fields.keys().cloned().collect(),
+            fields,
+            open: false,
+        });
+    }
     if v == "Uninspected" {
         *deferred = true;
         return Some(Type::Dyn);
@@ -87,7 +110,10 @@ fn decoded(v: &Value, open: bool, deferred: &mut bool) -> Option<Type> {
 
 fn contract(entry: &Value) -> Option<(Type, Vec<Type>, bool)> {
     let mut deferred = false;
-    if let Some(ty) = decoded(&entry["type"], false, &mut deferred) {
+    let read = decoded(&entry["type"], false, &mut deferred);
+    if decoded(&entry["writeType"], false, &mut deferred).is_some()
+        && let Some(ty) = read.clone()
+    {
         return Some((ty, vec![], deferred));
     }
     let open = entry["freeform"] == true;
@@ -96,7 +122,7 @@ fn contract(entry: &Value) -> Option<(Type, Vec<Type>, bool)> {
         .iter()
         .filter_map(|v| decoded(v, open, &mut deferred))
         .collect();
-    (open || !choices.is_empty()).then_some((Type::Dyn, choices, deferred))
+    (open || !choices.is_empty()).then_some((read.unwrap_or(Type::Dyn), choices, deferred))
 }
 
 // A schema is an evaluator plus its actual imported modules, followed by zero or
@@ -177,6 +203,11 @@ impl Project<'_> {
         let mut arguments = BTreeSet::new();
         for (node, args) in &instance.modules {
             let f = &self.facts[node];
+            for value in f.schema_options.values() {
+                schema
+                    .modules
+                    .push(scope_inputs(value, &self.module_contexts[&node.0]));
+            }
             for (span, expr) in &f.foreign {
                 let Some(expr) = expr else {
                     return Err(self.diagnostic(
@@ -247,6 +278,20 @@ impl Project<'_> {
                     .get_mut(&write.path[..n])
                     .unwrap()
                     .observe(&write.path[n..], &write.ty);
+            }
+        }
+        // A computed dictionary of data still has a statically known row type.
+        // Families and module-valued entries need the module evaluation context.
+        for (_, write) in &instance.writes {
+            if matches!(write.ty, Type::Attrs(ref t) if matches!(t.as_ref(), Type::Record(_) | Type::Named(_)))
+                && !instance.families.iter().any(|f| f.decl.path == write.path)
+                && !instance
+                    .writes
+                    .iter()
+                    .any(|(_, other)| other.module.is_some() && other.path.starts_with(&write.path))
+                && let Some(d) = demands.get_mut(&write.path)
+            {
+                d.data = true;
             }
         }
         let declared: BTreeSet<_> = instance.policies.keys().filter_map(|p| p.first()).collect();
@@ -375,6 +420,10 @@ impl Project<'_> {
             .filter(|v| !v.is_null())
         {
             let path: OptionPath = serde_json::from_value(entry["path"].clone()).unwrap();
+            if entry["namespace"] == true {
+                instance.namespaces.insert(path);
+                continue;
+            }
             match entry["type"].as_str() {
                 Some("keyedModule") => {
                     instance.foreign_destinations.insert(path.clone());
@@ -407,7 +456,12 @@ impl Project<'_> {
                             format!("incompatible declarations for {}", dotted(prefix, &path)),
                         ));
                     }
-                    if !instance.policies.contains_key(&path) {
+                    if !instance.policies.contains_key(&path)
+                        || instance
+                            .modules
+                            .iter()
+                            .any(|(n, _)| self.facts[n].schema_options.contains_key(&path))
+                    {
                         if let Some(pattern) = entry["pattern"].as_str() {
                             instance.patterns.insert(path.clone(), pattern.to_owned());
                         }
@@ -415,6 +469,11 @@ impl Project<'_> {
                             instance
                                 .deferred_types
                                 .insert(path.clone(), demands[&path].clone());
+                        }
+                        if let Some(input) = decoded(&entry["writeType"], false, &mut false)
+                            && input != ty
+                        {
+                            instance.write_types.insert(path.clone(), input);
                         }
                         if !choices.is_empty() {
                             instance.alternatives.insert(path.clone(), choices);
@@ -478,6 +537,13 @@ impl Project<'_> {
                     format!("cannot certify foreign option {}", path.join(".")),
                 )
             })?;
+            if let Some(input) = decoded(&entry["writeType"], false, &mut false)
+                && input != ty
+            {
+                instance.write_types.insert(path.clone(), input);
+            } else {
+                instance.write_types.remove(&path);
+            }
             instance.typed_options.insert(path.clone(), ty);
             if choices.is_empty() {
                 instance.alternatives.remove(&path);
@@ -498,13 +564,22 @@ impl Project<'_> {
             .iter()
             .map(|(path, demand)| serde_json::json!({"path":path,"demand":demand}))
             .collect();
+        let ctx = &self.module_contexts[&schema.origin];
+        let adapters = ctx.option_types.as_ref().map_or_else(
+            || "{}".to_owned(),
+            |p| {
+                format!(
+                    "(import (builtins.toPath {}) {{ inherit lib; }})",
+                    quote(&ctx.root.as_ref().unwrap().join(p).to_string_lossy())
+                )
+            },
+        );
         let query = format!(
-            "let inputs = rootInputs; lib = inputs.nixpkgs.lib; options = {}; in ({}) ((builtins.fromJSON {}) // {{ inherit options optionRoot; }})",
+            "let inputs = rootInputs; lib = inputs.nixpkgs.lib; options = {}; in ({}) ((builtins.fromJSON {}) // {{ inherit options optionRoot; adapters = {adapters}; }})",
             schema.options(),
             include_str!("schema.nix"),
             quote(&args.to_string())
         );
-        let ctx = &self.module_contexts[&schema.origin];
         let key = format!("{}:{}:{query}", ctx.instance, ctx.nix_lock);
         if let Some(v) = self.schema_cache.borrow().get(&key) {
             return Ok(v.clone());

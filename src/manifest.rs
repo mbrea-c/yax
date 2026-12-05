@@ -25,6 +25,8 @@ pub struct Info {
     pub version: Option<String>,
     #[serde(default)]
     pub discover: Vec<String>,
+    #[serde(rename = "optionTypes")]
+    pub option_types: Option<String>,
 }
 #[derive(Clone, Default, Deserialize)]
 pub struct Export {

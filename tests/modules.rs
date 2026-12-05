@@ -658,6 +658,39 @@ fn checked_evaluators_inspect_selected_packages_refinements_and_nested_unions() 
 }
 
 #[test]
+fn reflects_custom_types_coercions_and_partial_submodule_definitions() {
+    let w = Workspace::new();
+    w.write("types.nix", "_: { customFlag = _: { name = \"bool\"; }; }");
+    w.write("eval.nix", r#"_: let
+        option = type: { _type = "option"; inherit type; };
+        str = { name = "str"; check = builtins.isString; };
+        list = elemType: { name = "listOf"; nestedTypes = { inherit elemType; }; check = builtins.isList; };
+        row = { name = "submodule"; getSubOptions = _: { title = option str; }; };
+    in { options = {
+        enabled = option { name = "customFlag"; };
+        rows = option (list row);
+        names = option { name = "coercedTo"; nestedTypes = { coercedType = str; finalType = list str; }; };
+    }; }"#);
+    let src = r#"module Editor({ lib, ... }) {
+        config: lib.mkMerge([{ enabled: true }, { names: "one", rows: [{ title: "two" }] }]),
+    }
+    { package.name: "test", package.optionTypes: ./types.nix,
+      outputs: inputs => evalModulesWith(import ./eval.nix, { modules: [Editor] }),
+    }"#;
+    w.write("package.yax", src);
+    ok(w.cli(&["check"]));
+    for (before, after, diagnostic) in [
+        ("enabled: true", "enabled: 17", "expects Bool"),
+        ("names: \"one\"", "names: true", "expects"),
+        ("title: \"two\"", "title: 3", "rows expects"),
+        ("title: \"two\"", "titel: \"two\"", "rows expects"),
+    ] {
+        w.write("package.yax", &src.replace(before, after));
+        fails(w.cli(&["check"]), diagnostic);
+    }
+}
+
+#[test]
 fn native_modules_check_json_and_freeform_fields_across_imports() {
     let w = Workspace::new();
     let src = include_str!("fixtures/freeform.yax");
@@ -722,6 +755,7 @@ fn freeform_submodules_keep_declared_namespaces_and_recursive_contracts() {
       answer = option str;
     }; }"#);
     let src = r#"module Editor({ config, ... }) {
+      settings.nested.free: true,
       settings.title: "hello",
       settings.nested.enabled: true,
       settings.table.a.b.c: [{ d: [true] }],
@@ -738,11 +772,8 @@ fn freeform_submodules_keep_declared_namespaces_and_recursive_contracts() {
             "settings.title: true",
             "expects String",
         ),
-        (
-            "nested.enabled: true",
-            "nested.typo: true",
-            "no option declaration",
-        ),
+        ("nested.enabled: true", "nested.enabled: 42", "expects Bool"),
+        ("nested.enabled: true", "nested.free: 42", "nested.free"),
         (
             "settings.table.a.b.c",
             "strict.table.a.b.c",

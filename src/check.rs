@@ -1226,6 +1226,35 @@ fn free_variables<'a>(expr: &'a Expr, names: &mut BTreeSet<(&'a str, Access<'a>)
                 free_variables(value, &mut inner);
             }
             free_variables(body, &mut inner);
+            // Follow simple aliases across let bindings so the module checker
+            // can request config.services.foo.enable when cfg = config.services.foo.
+            for (root, access) in &inner {
+                let Access::Field(keys, start, end) = access else {
+                    continue;
+                };
+                let mut path = keys.clone();
+                let mut root = *root;
+                let mut seen = BTreeSet::new();
+                while let Some((_, expr)) = bindings.iter().find(|(k, _)| k.name == root) {
+                    if !seen.insert(root) {
+                        break;
+                    }
+                    let mut base = expr;
+                    let mut prefix = Vec::new();
+                    while let Select(parent, key) = &base.form {
+                        prefix.push(key.name.as_str());
+                        base = parent;
+                    }
+                    let Var(name) = &base.form else { break };
+                    prefix.reverse();
+                    prefix.append(&mut path);
+                    path = prefix;
+                    root = name;
+                }
+                if !seen.is_empty() && !bindings.iter().any(|(k, _)| k.name == root) {
+                    names.insert((root, Access::Field(path, *start, *end)));
+                }
+            }
             for (name, _) in bindings {
                 inner.retain(|(v, _)| *v != name.name);
             }
@@ -2090,7 +2119,8 @@ impl<'a> Checker<'a> {
                 let ty = self.annotation(a)?;
                 let v = self.expr_expected(x, env, Some(&ty))?;
                 let narrows = matches!(&v.ty, Type::Union(parts) if parts.iter().any(|p| accepts(p, &ty)))
-                    || v.ty == Type::Json && accepts(&Type::Json, &ty);
+                    || v.ty == Type::Json && accepts(&Type::Json, &ty)
+                    || v.ty == Type::Package && matches!(ty, Type::Record(_) | Type::OpenRecord(_));
                 let store_path = ty == Type::Package && matches!(v.ty, Type::Path | Type::String);
                 if !(narrows || store_path || matches!(ty, Type::Named(_)) && v.ty == Type::Dyn) {
                     expect(&ty, &v, &x.span)?;

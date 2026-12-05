@@ -3,6 +3,10 @@ use super::*;
 // Only expressions whose meaning is independent of inventory values may be used
 // to inspect a foreign evaluator's option declarations.
 pub(crate) fn schema_expression(expr: &Expr, file: &Path) -> Option<String> {
+    schema_expr_in(expr, file, &BTreeSet::new())
+}
+
+pub(super) fn schema_expr_in(expr: &Expr, file: &Path, scope: &BTreeSet<String>) -> Option<String> {
     fn render(expr: &Expr, file: &Path, locals: &BTreeSet<String>) -> Option<String> {
         let sub = |e| render(e, file, locals);
         match &expr.form {
@@ -22,6 +26,53 @@ pub(crate) fn schema_expression(expr: &Expr, file: &Path) -> Option<String> {
                     render(body, file, &scope)?
                 ))
             }
+            Form::Lambda(LambdaParam::Pattern(p), body)
+                if p.alias.is_none() && p.fields.iter().all(|(_, default)| default.is_none()) =>
+            {
+                let mut scope = locals.clone();
+                let mut args = Vec::new();
+                let mut bindings = Vec::new();
+                for (param, _) in &p.fields {
+                    let key = &param.key.name;
+                    scope.insert(key.clone());
+                    args.push(key.to_owned());
+                    bindings.push(format!("schema_{key} = {key};"));
+                }
+                if p.open {
+                    args.push("...".into());
+                }
+                let body = render(body, file, &scope)?;
+                let body = if bindings.is_empty() {
+                    body
+                } else {
+                    format!("let {} in {body}", bindings.join(" "))
+                };
+                Some(format!("({{ {} }}: {body})", args.join(", ")))
+            }
+            Form::ComputedSelect(obj, key) => Some(format!("({}).${{{}}}", sub(obj)?, sub(key)?)),
+            Form::If(c, a, b) => Some(format!(
+                "(if {} then {} else {})",
+                sub(c)?,
+                sub(a)?,
+                sub(b)?
+            )),
+            Form::Binary(op, a, b) => Some(format!("({} {} {})", sub(a)?, op.symbol(), sub(b)?)),
+            Form::Let(defs, body) => {
+                let mut scope = locals.clone();
+                scope.extend(defs.iter().map(|(k, _)| k.name.clone()));
+                let defs = defs
+                    .iter()
+                    .map(|(k, v)| {
+                        Some(format!("schema_{} = {};", k.name, render(v, file, &scope)?))
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                Some(format!(
+                    "(let {} in {})",
+                    defs.join(" "),
+                    render(body, file, &scope)?
+                ))
+            }
+            Form::Var(n) if n == "null" => Some("null".into()),
             Form::Record(r) if r.constructor.is_none() && r.methods.is_empty() => {
                 let fields = r
                     .fields
@@ -58,7 +109,7 @@ pub(crate) fn schema_expression(expr: &Expr, file: &Path) -> Option<String> {
             _ => None,
         }
     }
-    render(expr, file, &BTreeSet::new())
+    render(expr, file, scope)
 }
 
 // Keep closed settings such as nixpkgs.hostPlatform available to the foreign
@@ -70,7 +121,16 @@ pub(super) fn schema_config(
     path: &mut OptionPath,
     out: &mut Vec<(OptionPath, String)>,
 ) {
-    if let Form::Record(r) = &expr.form
+    if let Form::Let(defs, body) = &expr.form {
+        // Only lib and inputs can be free in a schema expression. A local
+        // binding of either name changes its meaning.
+        if !defs
+            .iter()
+            .any(|(key, _)| matches!(key.name.as_str(), "lib" | "inputs"))
+        {
+            schema_config(body, file, path, out);
+        }
+    } else if let Form::Record(r) = &expr.form
         && r.constructor.is_none()
         && r.methods.is_empty()
         && !r.fields.is_empty()

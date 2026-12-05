@@ -291,7 +291,7 @@ fn stage(root: &Path, update: Option<&[String]>) -> Result<Prepared> {
         }
         project.context.index(&buffers).map_err(|e| e.message)?;
         staged.insert(id.clone(), std::sync::Arc::new(project.context.clone()));
-        let staged_api = check_package(&project.context, &buffers, &mut BTreeSet::new())?;
+        let staged_api = check_package(&staged[id], &buffers, &mut project, &mut BTreeSet::new())?;
         if staged_api != apis[id] {
             return Err(format!(
                 "public interface of {} changed during preparation",

@@ -378,7 +378,8 @@ The checker also recognizes `pkgs.formats.json({}).type` in option declarations.
 When consuming a pinned Nix submodule, Yax uses its declared options and its
 freeform element type. A freeform plugin setting needs a per-key declaration
 only if you want a narrower contract for that key. Freeform values with opaque
-Nix types retain their runtime checks.
+Nix types retain their runtime checks. In a foreign freeform submodule, a declared option such as
+`settings.window.width` keeps its own type. Sibling keys such as `settings.window.padding` use the freeform contract.
 
 Run `yax check examples/modules --module pkg::root::Configuration` to check a
 specific evaluation. Yax combines declarations and reads at each destination.
@@ -413,6 +414,19 @@ String literals assigned to a `strMatching` option such as
 `networking.hostName` go through its pinned predicate during checking.
 A computed string goes through that predicate during Nix evaluation. Hovering
 an option with a known checking context shows its upstream pattern.
+
+A package can describe an upstream library's custom option types with `package.optionTypes: ./option-types.nix`.
+The file receives `{ lib }` and returns functions keyed by the Nix type's functor name. Each function receives the
+original option type and returns a Nixpkgs type describing its accepted values. For example, a library whose
+`pluginId` type accepts identifiers can declare its string contract with the following file.
+
+```nix
+{ lib }: { pluginId = _: lib.types.str; }
+```
+
+These are handwritten interop contracts tied to the package's pins. The checker uses them when inspecting a foreign
+evaluator. Nix still applies the original predicates and merge functions. Yax also distinguishes the input and result
+of Nix coercions and checks record fields inside lists of submodules.
 
 ### Parameterized module families
 

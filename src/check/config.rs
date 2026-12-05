@@ -155,6 +155,7 @@ pub(crate) struct Facts {
     pub typed_options: BTreeMap<OptionPath, Type>,
     pub foreign: Vec<(Span, Option<String>)>,
     pub static_config: Vec<(OptionPath, String)>,
+    pub schema_options: BTreeMap<OptionPath, String>,
     pub evaluator: Option<String>,
     pub parent: Option<usize>,
     pub destinations: BTreeMap<OptionPath, Destination>,
@@ -538,15 +539,15 @@ impl Checker<'_> {
         };
         // Lower config once with ordinary lexical scope. The module system owns merge and evaluation.
         let config = self.expr(&m.config, &local)?;
-        if facts.requested.contains("pkgs") {
-            let mut uses = BTreeSet::new();
-            free_variables(&m.config, &mut uses);
-            for (name, access) in uses {
-                if let ("pkgs", Access::Field(path, start, end)) = (name, access) {
-                    facts
-                        .package_paths
-                        .entry(path.into_iter().map(str::to_owned).collect())
-                        .or_insert(start..end);
+        let mut uses = BTreeSet::new();
+        free_variables(&m.config, &mut uses);
+        for (name, access) in uses {
+            if let Access::Field(path, start, end) = access {
+                let path: Vec<_> = path.into_iter().map(str::to_owned).collect();
+                if name == "pkgs" && facts.requested.contains("pkgs") {
+                    facts.package_paths.entry(path).or_insert(start..end);
+                } else if name == "config" && facts.requested.contains("config") {
+                    self.config_reads.last_mut().unwrap().insert(path);
                 }
             }
         }
@@ -763,6 +764,33 @@ impl Checker<'_> {
             && let Some(ty) = families::declared_type(expr, &facts.requested)
         {
             facts.typed_options.insert(prefix.to_vec(), ty);
+        } else if let Some(value) = families::schema_expr_in(expr, self.path, &facts.requested) {
+            let mut free = BTreeSet::new();
+            free_variables(expr, &mut free);
+            let args: BTreeSet<_> = free
+                .into_iter()
+                .map(|(name, _)| name)
+                .filter(|name| facts.requested.contains(*name))
+                .collect();
+            let formals = args.iter().map(|k| format!("{k}, ")).collect::<String>();
+            let bindings = args
+                .iter()
+                .map(|k| format!("schema_{k} = {k}; "))
+                .collect::<String>();
+            let rhs = if bindings.is_empty() {
+                value
+            } else {
+                format!("(let {bindings}in {value})")
+            };
+            let key = prefix
+                .iter()
+                .map(|k| quote(k))
+                .collect::<Vec<_>>()
+                .join(".");
+            facts.schema_options.insert(
+                prefix.to_vec(),
+                format!("({{ {formals}... }}: {{ options.{key} = {rhs}; }})"),
+            );
         }
         // A foreign option declaration may supply a default or transform the
         // merged value. Do not infer a module target from writes alone.
@@ -813,6 +841,18 @@ impl Checker<'_> {
             } else {
                 (f.as_ref(), None)
             };
+            if let Form::Select(base, key) = &f.form
+                && key.name == "mkMerge"
+                && facts.requested.contains("lib")
+                && !bindings.contains_key("lib")
+                && matches!(&base.form, Form::Var(n) if n == "lib")
+                && let Form::List(parts) = &value.form
+            {
+                for part in parts {
+                    self.module_writes(part, path, facts, bindings)?;
+                }
+                return Ok(());
+            }
             if let Form::Select(base, key) = &op.form
                 && facts.requested.contains("lib")
                 && !bindings.contains_key("lib")

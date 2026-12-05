@@ -466,6 +466,24 @@ impl Graph {
                     .filter(|(_, n)| n.package.is_some())
                     .map(|(id, n)| (id.clone(), n.root.clone()))
                     .collect(),
+                option_types: node
+                    .package
+                    .as_ref()
+                    .unwrap()
+                    .package
+                    .option_types
+                    .as_ref()
+                    .map(|p| {
+                        let path = absolute(&node.root.join(p));
+                        if !path.starts_with(&node.root) || !path.is_file() {
+                            return Err(format!(
+                                "optionTypes must name a file inside the package: {}",
+                                path.display()
+                            ));
+                        }
+                        Ok(path.strip_prefix(&node.root).unwrap().to_owned())
+                    })
+                    .transpose()?,
                 discovery_roots: node
                     .package
                     .as_ref()
@@ -563,13 +581,14 @@ impl Graph {
             if !id.is_empty() || include_root {
                 apis.insert(
                     id.clone(),
-                    check_package(&context, buffers, unchecked).map_err(|e| {
-                        if id.is_empty() {
-                            e
-                        } else {
-                            format!("input {id}: {e}")
-                        }
-                    })?,
+                    check_package(&context, buffers, &mut Project::new(buffers), unchecked)
+                        .map_err(|e| {
+                            if id.is_empty() {
+                                e
+                            } else {
+                                format!("input {id}: {e}")
+                            }
+                        })?,
                 );
             }
             contexts.insert(id.clone(), context);
@@ -596,9 +615,9 @@ impl Graph {
 fn check_package(
     ctx: &Context,
     buffers: &Buffers,
+    project: &mut Project<'_>,
     unchecked: &mut BTreeSet<String>,
 ) -> Result<Api> {
-    let mut project = Project::new(buffers);
     project.context = ctx.clone();
     let mut modules = ctx
         .public_modules
@@ -606,12 +625,14 @@ fn check_package(
         .map(|name| (name.clone(), check::Types::new()))
         .collect::<BTreeMap<_, _>>();
     let mut cached = BTreeMap::new();
-    for path in &ctx.files {
+    let entry = ctx.root.as_ref().unwrap().join("package.yax");
+    // Check reachable modules with their evaluator before standalone exports.
+    for path in std::iter::once(&entry).chain(ctx.files.iter().filter(|p| **p != entry)) {
         project
             .load(path, &path.with_extension("nix"))
             .map_err(|d| d.render())?;
     }
-    unchecked.extend(project.unchecked);
+    unchecked.extend(project.unchecked.iter().cloned());
     for (qualified, site) in &ctx.exports {
         let path = &site.path;
         if !cached.contains_key(path) {

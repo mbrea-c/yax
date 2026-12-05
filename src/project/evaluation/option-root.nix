@@ -18,7 +18,11 @@ let
     else anything;
   free = options._module.freeformType.value or null;
   item = element free;
-in if builtins.hasAttr key options then options.${key}
+  known = options.${key};
+in if builtins.hasAttr key options then
+  if free != null && item != null && builtins.isAttrs known && (known._type or "") != "option"
+  then known // { _module = (known._module or {}) // { freeformType.value = item; }; }
+  else known
 else if free == null || builtins.elem key declared then null
 else if item == null then throw "cannot inspect the element type of freeform option type ${free.name}"
 else { _type = "option"; freeform = true; type = item; }

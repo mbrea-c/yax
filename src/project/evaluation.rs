@@ -33,8 +33,10 @@ struct Instance {
     pkgs: Option<Type>,
     applied: BTreeSet<OptionPath>,
     foreign_types: BTreeSet<OptionPath>,
+    namespaces: BTreeSet<OptionPath>,
     patterns: BTreeMap<OptionPath, String>,
     alternatives: BTreeMap<OptionPath, Vec<Type>>,
+    write_types: BTreeMap<OptionPath, Type>,
     family: bool,
     params: Option<Types>,
     evaluated_output: bool,
@@ -516,11 +518,12 @@ impl Project<'_> {
                         ),
                     ));
                 }
-                if let Some((p, _)) = facts
-                    .options
-                    .iter()
-                    .find(|(p, policy)| policy.is_none() && !facts.typed_options.contains_key(*p))
-                {
+                if let Some((p, _)) = facts.options.iter().find(|(p, policy)| {
+                    policy.is_none()
+                        && !facts.typed_options.contains_key(*p)
+                        && !instance.foreign_types.contains(*p)
+                        && !instance.foreign_destinations.contains(*p)
+                }) {
                     return Err(self.diagnostic(
                         node,
                         &(node.1..node.1),
@@ -645,7 +648,11 @@ impl Project<'_> {
             if let Some((len, ty)) = (1..=write.path.len())
                 .find_map(|n| instance.typed_options.get(&write.path[..n]).map(|t| (n, t)))
             {
-                let mut expected = ty.clone();
+                let mut expected = instance
+                    .write_types
+                    .get(&write.path[..len])
+                    .unwrap_or(ty)
+                    .clone();
                 for key in &write.path[len..] {
                     expected = write_field(&expected, key, &write.span).map_err(|e| {
                         self.diagnostic(node, &write.span, format!("{name}: {}", e.message))
@@ -739,7 +746,10 @@ impl Project<'_> {
                     self.unchecked
                         .insert(format!("unchecked option {name} (foreign declaration)"));
                 }
-            } else if write.path.starts_with(&["_module".into(), "args".into()]) {
+            } else if (instance.namespaces.contains(&write.path)
+                && matches!(&write.ty, Type::Record(fields) if fields.is_empty()))
+                || write.path.starts_with(&["_module".into(), "args".into()])
+            {
                 continue;
             } else if write.path.is_empty() {
                 if !matches!(write.ty, Type::Dyn | Type::Record(_) | Type::OpenRecord(_)) {
@@ -782,7 +792,10 @@ impl Project<'_> {
             }
         }
         for ((node, path), writes) in grouped {
-            let ty = &instance.typed_options[path];
+            let ty = instance
+                .write_types
+                .get(path)
+                .unwrap_or(&instance.typed_options[path]);
             if !consistent_writes(ty, &writes, instance.foreign_types.contains(path)) {
                 return Err(self.diagnostic(
                     node,
@@ -832,6 +845,12 @@ fn consistent_writes(ty: &Type, writes: &[(&[String], &Type, &Span)], foreign: b
 // A dotted definition selects the record-shaped branches of an either option.
 // A read, in contrast, must be valid on every branch (selected_field).
 fn write_field(ty: &Type, key: &str, span: &Span) -> crate::syntax::Result<Type> {
+    if let Type::Pattern { fields, .. } = ty {
+        return fields
+            .get(key)
+            .cloned()
+            .ok_or_else(|| Error::at(span.clone(), format!("unknown option field {key}")));
+    }
     if ty == &Type::Json {
         return Ok(Type::Json);
     }

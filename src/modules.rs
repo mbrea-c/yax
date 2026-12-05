@@ -119,6 +119,7 @@ pub struct Context {
     pub input_roots: BTreeMap<String, PathBuf>,
     pub package_roots: BTreeMap<String, PathBuf>,
     pub discovery_roots: Vec<PathBuf>,
+    pub option_types: Option<PathBuf>,
     pub files: BTreeSet<PathBuf>,
     pub exports: BTreeMap<Vec<String>, ExportSite>,
     pub config_exports: BTreeMap<Vec<String>, ModuleSite>,
