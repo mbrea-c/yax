@@ -63,7 +63,7 @@ let
           edge = builtins.elemAt spec.edges i;
         in
         if edge.native then
-          [ (project row target local (id + ":import:" + toString i) edge.value) ]
+          [ (project row target local (id + ":import:" + toString i + builtins.toJSON consumed) edge.value) ]
         else
           [ ]
       ) (builtins.length spec.edges);
@@ -113,7 +113,9 @@ let
               r:
               if s.when r.values then
                 [
-                  (project r name (s.family == name) s.id (s.entry r.values))
+                  (project r name (s.family == name) (s.id + builtins.toJSON (map (n: r.indices.${n}) s.requires)) (
+                    s.entry r.values
+                  ))
                 ]
               else
                 [ ]

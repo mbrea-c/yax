@@ -98,6 +98,7 @@ impl Checker<'_> {
             }
         }
         let mut sources = BTreeMap::new();
+        let mut row_types = BTreeMap::new();
         let mut parameter_defs = String::new();
         let mut selectors = Vec::new();
         let scope = |names: &[&RowParam]| {
@@ -155,6 +156,9 @@ impl Checker<'_> {
                 row_lambda(&params, &source.nix),
                 strings(deps.iter().map(|p| p.key.name.as_str()))
             ));
+            let mut available = params.clone();
+            available.insert(r.key.name.clone(), types[&r.key.name].clone());
+            row_types.insert(r.key.name.clone(), available);
             sources.insert(
                 r.key.name.clone(),
                 self.selection(&r.source).in_scope(&symbols(&params)),
@@ -267,7 +271,7 @@ impl Checker<'_> {
             let parent = f.parent.as_ref().map(|p| p.name.clone());
             let decl = FamilyFacts {
                 inventory: None,
-                row_types: types.clone(),
+                row_types: row_types.clone(),
                 bindings: deps
                     .iter()
                     .map(|r| (r.key.name.clone(), sources[&r.key.name].clone()))
@@ -300,10 +304,6 @@ impl Checker<'_> {
             let mut indexes = Vec::new();
             for (i, s) in selectors.iter().enumerate() {
                 let subset = s.requirements.iter().all(|n| decl.params.contains_key(n));
-                let superset = decl.params.keys().all(|n| s.requirements.contains(n));
-                if !subset && !superset {
-                    continue;
-                }
                 let mut selector = s.facts.clone();
                 selector.local = s.family.as_ref() == Some(&f.name.name);
                 selector.many = !subset;

@@ -7,6 +7,7 @@ pub(super) struct FamilyInstance {
     name: String,
     pub(super) decl: FamilyFacts,
     members: Vec<Node>,
+    optional_members: BTreeMap<BTreeSet<String>, BTreeSet<Node>>,
     children: Vec<Self>,
     entries: BTreeMap<Node, Projection>,
     scopes: BTreeSet<String>,
@@ -289,6 +290,7 @@ impl Project<'_> {
 
     fn entrypoint_variants(&self, family: &FamilyInstance) -> Vec<Variant> {
         let mut groups = BTreeSet::new();
+        groups.extend(family.optional_members.values().cloned());
         for child in &family.children {
             child.descendant_contributions(&family.name, &mut groups);
         }
@@ -366,6 +368,7 @@ impl Project<'_> {
                             name: name.clone(),
                             decl: d.clone(),
                             members: Vec::new(),
+                            optional_members: BTreeMap::new(),
                             children: Vec::new(),
                             entries: Default::default(),
                             scopes: Default::default(),
@@ -400,7 +403,7 @@ impl Project<'_> {
                                 format!("unknown row parameter {name}"),
                             )
                         })?;
-                        params.insert(name.clone(), ty.clone());
+                        params.extend(ty.clone());
                     }
                     let mut pending = vec![body.clone()];
                     let mut seen = BTreeSet::new();
@@ -411,6 +414,19 @@ impl Project<'_> {
                         family.row_params.insert(n.clone(), params.clone());
                         pending
                             .extend(self.facts[&n].imports.iter().filter_map(|(n, _)| n.clone()));
+                    }
+                    let additional: BTreeSet<_> = params
+                        .keys()
+                        .filter(|n| !family.decl.params.contains_key(*n))
+                        .cloned()
+                        .collect();
+                    if !additional.is_empty() {
+                        family
+                            .optional_members
+                            .entry(additional)
+                            .or_default()
+                            .insert(body.clone());
+                        continue;
                     }
                 }
                 family.members.push(body.clone());

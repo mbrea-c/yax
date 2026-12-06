@@ -188,7 +188,7 @@ pub(crate) struct RowSelector {
 pub(crate) struct FamilyFacts {
     pub row_selectors: Vec<RowSelector>,
     pub inventory: Option<(String, Selection)>,
-    pub row_types: Types,
+    pub row_types: BTreeMap<String, Types>,
     pub bindings: Vec<(String, Selection)>,
     pub guarded: bool,
     pub entrypoint: Option<(Selection, Span)>,

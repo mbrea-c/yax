@@ -570,7 +570,7 @@ impl Checker<'_> {
                 FamilyFacts {
                     row_selectors: Vec::new(),
                     inventory: Some((f.parameter.name.clone(), source_selection)),
-                    row_types: Types::new(),
+                    row_types: BTreeMap::new(),
                     bindings: Vec::new(),
                     guarded: false,
                     entrypoint,

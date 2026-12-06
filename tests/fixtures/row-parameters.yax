@@ -3,7 +3,7 @@ struct Host { name: String, users: List<User> }
 
 module Login {
   contribute Systems params(user) {
-    accounts[user.login]: { enabled: true },
+    import modules [module { accounts[user.login]: { enabled: true } }];
   }
 }
 

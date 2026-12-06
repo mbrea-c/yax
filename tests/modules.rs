@@ -530,6 +530,32 @@ fn dependent_list_parameters_check_each_contribution_in_its_destination() {
     let formatted = ok(w.stdin(&["fmt", "-"], src.as_bytes()));
     assert_eq!(formatted, ok(w.stdin(&["fmt", "-"], formatted.as_bytes())));
     assert!(formatted.contains("requires { host: Host }"));
+    // An independent row can address Systems even when it shares no parameters
+    // with the destination. Its contributions must still be checked.
+    let independent = r#"param(site: String) from ["lab"] entrypoint module {
+        contribute Systems params(site) { typo: site }
+    };
+    param(host: Host)"#;
+    fails(
+        check(&src.replace("param(host: Host)", independent)),
+        "typo",
+    );
+    // Without any users, this optional contributor cannot supply a declaration
+    // for a shared host write.
+    fails(
+        check(
+            &src.replace("logins: Opt::new(Strings {}),", "")
+                .replace(
+                    "logins: [user.login],",
+                    "options: { logins: Opt::new(Strings {}) }, config: { logins: [user.login] },",
+                )
+                .replace(
+                    "  options: {\n    systems:",
+                    "  contribute Systems { logins: [\"required\"] }\n  options: {\n    systems:",
+                ),
+        ),
+        "logins",
+    );
     let narrow = ok(w.stdin(&["fmt", "--max-width", "35", "-"], src.as_bytes()));
     assert_eq!(
         narrow,
