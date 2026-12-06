@@ -99,12 +99,12 @@ pub(super) fn schema_expr_in(expr: &Expr, file: &Path, scope: &BTreeSet<String>)
             )),
             Form::Path(p) | Form::Import(p) => {
                 let path = crate::project::absolute(&file.parent()?.join(p));
-                let path = format!("(builtins.toPath {})", quote(path.to_str()?));
-                Some(if matches!(expr.form, Form::Import(_)) {
-                    format!("(import {path})")
+                let helper = if matches!(expr.form, Form::Import(_)) {
+                    "yaxLocalImport"
                 } else {
-                    path
-                })
+                    "yaxLocalPath"
+                };
+                Some(format!("({helper} {})", quote(path.to_str()?)))
             }
             _ => None,
         }
@@ -242,6 +242,12 @@ impl Checker<'_> {
                     .join(".");
                 fields.push_str(&format!("{key} = {expr}; "));
             }
+            facts.evaluator_label = match &target.form {
+                Form::Import(path) => format!("import {path}"),
+                Form::Select(_, key) => key.name.clone(),
+                Form::Var(name) => name.clone(),
+                _ => "evalModulesWith".into(),
+            };
             facts.evaluator = Some(format!("(args: ({eval}) (args // {{ {fields} }}))"));
             facts.composes = true;
             self.facts.insert(span.start, facts);

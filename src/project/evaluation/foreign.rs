@@ -125,21 +125,69 @@ fn contract(entry: &Value) -> Option<(Type, Vec<Type>, bool)> {
     (open || !choices.is_empty()).then_some((read.unwrap_or(Type::Dyn), choices, deferred))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SchemaWork {
+    Contracts,
+    WriteTypes,
+    Literals,
+}
+impl SchemaWork {
+    fn description(self) -> &'static str {
+        match self {
+            Self::Contracts => "Inspecting option contracts",
+            Self::WriteTypes => "Refining option write types",
+            Self::Literals => "Checking Nix literal predicates",
+        }
+    }
+}
+
+struct SchemaQuery<'a> {
+    shape: &'a str,
+    expression: &'a str,
+    values: &'a [String],
+    args: &'a Value,
+}
+
+// With a logger that suppresses traces we can still use the exact config key.
+// Ignore unrelated Nix messages. Extra dependency markers only narrow reuse.
+fn observed_config(stderr: &[u8], len: usize) -> Option<Vec<usize>> {
+    let log = std::str::from_utf8(stderr).ok()?;
+    if !log
+        .lines()
+        .any(|line| line == "trace: yax-option-recording")
+    {
+        return None;
+    }
+    let mut slots = BTreeSet::new();
+    for arg in log
+        .lines()
+        .filter_map(|line| line.strip_prefix("trace: yax-option-config "))
+    {
+        let i = arg.parse::<usize>().ok().filter(|&i| i < len)?;
+        slots.insert(i);
+    }
+    Some(slots.into_iter().collect())
+}
+
 // A schema is an evaluator plus its actual imported modules, followed by zero or
 // more keyed submodule boundaries. No inventory key participates in its identity.
 #[derive(Clone)]
 pub(super) struct Schema {
     origin: PathBuf,
     evaluator: String,
+    label: String,
+    config_values: Vec<String>,
     dynamic_pkgs: Option<(Node, Span, OptionPath)>,
     parents: Vec<(Vec<String>, OptionPath)>,
     modules: Vec<String>,
 }
 impl Schema {
-    pub(super) fn new(origin: &Path, evaluator: String) -> Self {
+    pub(super) fn new(origin: &Path, evaluator: String, label: String) -> Self {
         Self {
             origin: origin.into(),
             evaluator,
+            label,
+            config_values: Vec::new(),
             dynamic_pkgs: None,
             parents: Vec::new(),
             modules: Vec::new(),
@@ -151,6 +199,94 @@ impl Schema {
             .parents
             .push((std::mem::take(&mut child.modules), path.clone()));
         child
+    }
+    pub(super) fn family_child(&self, path: &OptionPath, name: &str) -> Self {
+        let mut schema = self.child(path);
+        schema.label = format!("family {name}");
+        schema
+    }
+    fn progress(
+        &self,
+        action: SchemaWork,
+        ctx: &crate::modules::Context,
+        prefix: &[String],
+        requests: &BTreeMap<OptionPath, Demand>,
+        args: &Value,
+    ) -> String {
+        let preview = |names: &[String]| {
+            let mut text = names.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+            if names.len() > 3 {
+                text.push_str(&format!(" (+{} more)", names.len() - 3));
+            }
+            text
+        };
+        let dotted_json = |path: &Value| {
+            path.as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(".")
+        };
+        let literals = args["literals"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let mut work = Vec::new();
+        if action == SchemaWork::Literals {
+            let names: BTreeSet<_> = literals.iter().map(|l| dotted_json(&l["path"])).collect();
+            work.push(preview(&names.into_iter().collect::<Vec<_>>()));
+        } else {
+            let mut paths = requests.keys().peekable();
+            let mut leaves = Vec::new();
+            while let Some(path) = paths.next() {
+                if !paths.peek().is_some_and(|next| next.starts_with(path)) {
+                    leaves.push(path.join("."));
+                }
+            }
+            if !leaves.is_empty() {
+                work.push(preview(&leaves));
+            }
+            if let Some(packages) = args["packagePaths"].as_array().filter(|xs| !xs.is_empty()) {
+                let names: Vec<_> = packages
+                    .iter()
+                    .map(|p| format!("pkgs.{}", dotted_json(p)))
+                    .collect();
+                work.push(preview(&names));
+            }
+            if let Some(args) = args["arguments"].as_array().filter(|xs| !xs.is_empty()) {
+                let names = args
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                work.push(format!("module arguments {names}"));
+            }
+        }
+        if !literals.is_empty() {
+            let plural = if literals.len() == 1 { "" } else { "s" };
+            work.push(format!("{} literal check{plural}", literals.len()));
+        }
+        let work = work.join(" · ");
+        let action = action.description();
+        let origin = self
+            .origin
+            .strip_prefix(
+                ctx.root
+                    .as_deref()
+                    .unwrap_or(self.origin.parent().unwrap_or(Path::new(""))),
+            )
+            .unwrap_or(&self.origin);
+        let dest = if prefix.is_empty() {
+            String::new()
+        } else {
+            format!(" at {}", prefix.join("."))
+        };
+        format!(
+            "{action} for {}{dest} ({}) — {work}",
+            self.label,
+            origin.display()
+        )
     }
     fn options(&self) -> String {
         let mut levels = self
@@ -198,6 +334,22 @@ impl Project<'_> {
             }
             return Ok(());
         };
+        if prefix.is_empty() {
+            let names = instance
+                .modules
+                .iter()
+                .filter_map(|(node, _)| {
+                    self.facts[node]
+                        .identity
+                        .as_ref()
+                        .map(|(_, name)| name.as_str())
+                })
+                .take(3)
+                .collect::<Vec<_>>();
+            if !names.is_empty() {
+                schema.label = format!("{} ({})", names.join(", "), schema.label);
+            }
+        }
         let origin = (schema.origin.clone(), 0);
         let mut requests = instance.reads.clone();
         let mut arguments = BTreeSet::new();
@@ -253,7 +405,9 @@ impl Project<'_> {
                 }
                 let keys = path.iter().map(|k| quote(k)).collect::<Vec<_>>().join(".");
                 let value = scope_inputs(value, &self.module_contexts[&node.0]);
-                definitions.push_str(&format!("{keys} = {value}; "));
+                let index = schema.config_values.len();
+                schema.config_values.push(value);
+                definitions.push_str(&format!("{keys} = yaxConfigValue {index}; "));
             }
             if !definitions.is_empty() {
                 schema.modules.push(format!(
@@ -337,7 +491,7 @@ impl Project<'_> {
             .collect();
         let query = serde_json::json!({"declared": declared, "literals": literals, "packagePaths": package_paths, "arguments": arguments});
         let json = self
-            .inspect_schema(schema, &demands, query)
+            .inspect_schema(schema, prefix, &demands, query)
             .map_err(|err| {
                 self.diagnostic(
                     &origin,
@@ -497,6 +651,7 @@ impl Project<'_> {
     pub(super) fn refine_foreign_writes(
         &self,
         instance: &mut Instance,
+        prefix: &[String],
         checked: &Checked,
     ) -> Result<(), Diagnostic> {
         if instance.deferred_types.is_empty() {
@@ -526,7 +681,7 @@ impl Project<'_> {
         let schema = instance.schema.as_ref().unwrap();
         let origin = (schema.origin.clone(), 0);
         let json = self
-            .inspect_schema(schema, &requests, serde_json::json!({}))
+            .inspect_schema(schema, prefix, &requests, serde_json::json!({}))
             .map_err(|e| self.diagnostic(&origin, &(0..0), e))?;
         for entry in json["paths"].as_array().unwrap() {
             let path: OptionPath = serde_json::from_value(entry["path"].clone()).unwrap();
@@ -557,6 +712,7 @@ impl Project<'_> {
     fn inspect_schema(
         &self,
         schema: &Schema,
+        prefix: &[String],
         requests: &BTreeMap<OptionPath, Demand>,
         mut args: Value,
     ) -> Result<Value, String> {
@@ -569,48 +725,199 @@ impl Project<'_> {
             || "{}".to_owned(),
             |p| {
                 format!(
-                    "(import (builtins.toPath {}) {{ inherit lib; }})",
+                    "((yaxLocalImport {}) {{ inherit lib; }})",
                     quote(&ctx.root.as_ref().unwrap().join(p).to_string_lossy())
                 )
             },
         );
-        let query = format!(
-            "let inputs = rootInputs; lib = inputs.nixpkgs.lib; options = {}; in ({}) ((builtins.fromJSON {}) // {{ inherit options optionRoot; adapters = {adapters}; }})",
-            schema.options(),
-            include_str!("schema.nix"),
+        let inputs = scope_inputs("inputs", ctx);
+        let options = schema.options();
+        let body = |definitions: &str| {
+            format!(
+                "let optionRoot = ({}); allInputs = ({}) (builtins.fromJSON {}) (builtins.fromJSON {}); inputs = {inputs}; lib = inputs.nixpkgs.lib; yaxConfigValue = {definitions}; options = {options}; in args: ({}) (args // {{ inherit options optionRoot; adapters = {adapters}; }})",
+                include_str!("option-root.nix"),
+                include_str!("locked-inputs.nix"),
+                quote(&ctx.nix_lock.to_string()),
+                quote(&serde_json::to_string(ctx.nix_local_sources.as_ref()).unwrap()),
+                include_str!("schema.nix"),
+            )
+        };
+        let values = format!(
+            "i: builtins.elemAt [ {} ] i",
+            schema.config_values.join(" ")
+        );
+        let full = body(&values);
+        let live = format!(
+            "let yaxLocalPath = builtins.toPath; yaxLocalImport = p: import (yaxLocalPath p); in ({full}) (builtins.fromJSON {})",
             quote(&args.to_string())
         );
-        let inputs = scope_inputs("inputs", ctx);
-        let expr = format!(
-            "let optionRoot = ({}); allInputs = ({}) (builtins.fromJSON {}) (builtins.fromJSON {}); rootInputs = {inputs}; in {query}",
-            include_str!("option-root.nix"),
-            include_str!("locked-inputs.nix"),
-            quote(&ctx.nix_lock.to_string()),
-            quote(&serde_json::to_string(ctx.nix_local_sources.as_ref()).unwrap())
-        );
-        if let Some(v) = self.schema_cache.borrow_mut().get(&expr) {
+        if let Some(v) = self.schema_cache.borrow_mut().get(&live) {
             return Ok(v);
         }
+        let action = if args.get("declared").is_some() {
+            SchemaWork::Contracts
+        } else {
+            SchemaWork::WriteTypes
+        };
+        let progress = |action| {
+            if let Some(report) = &self.schema_reporter {
+                report(schema.progress(action, ctx, prefix, requests, &args));
+            }
+        };
+        let cached = if let Some(cache) =
+            super::cache::Cache::new(&[&options, &adapters, &values], ctx)
+        {
+            // Keep the declarations and structure in the shared key. A cold
+            // query observes the specific configuration RHSs that Nix forces.
+            let shape = body("yaxConfiguration");
+            let definitions =
+                format!("i: builtins.trace (\"yax-option-config \" + toString i) (({values}) i)");
+            let query = SchemaQuery {
+                shape: &shape,
+                expression: &body(&definitions),
+                values: &schema.config_values,
+                args: &args,
+            };
+            self.cached_schema(&cache, &query, action, &progress)?
+        } else {
+            None
+        };
+        let value = match cached {
+            Some(value) => value,
+            None => {
+                progress(action);
+                self.eval_schema(&live, false)?.0
+            }
+        };
+        self.schema_cache
+            .borrow_mut()
+            .current
+            .insert(live, value.clone());
+        Ok(value)
+    }
+
+    fn cached_schema(
+        &self,
+        cache: &super::cache::Cache,
+        query: &SchemaQuery<'_>,
+        action: SchemaWork,
+        progress: &impl Fn(SchemaWork),
+    ) -> Result<Option<Value>, String> {
+        let mut contract_args = query.args.clone();
+        let literals = contract_args
+            .as_object_mut()
+            .unwrap()
+            .remove("literals")
+            .unwrap_or_else(|| serde_json::json!([]));
+        let key = cache.key(query.shape, &contract_args);
+        let validation_key = cache.key(&key, &literals);
+        let all_values = blake3::hash(query.expression.as_bytes()).to_hex();
+        let exact = |base: &str| format!("{base}-{all_values}");
+        let mut contract = cache
+            .lookup(&key, &exact(&key), query.values)
+            .as_ref()
+            .and_then(super::cache::Cache::contract);
+        let mut invalid = if literals.as_array().is_none_or(Vec::is_empty) {
+            Some(serde_json::json!([]))
+        } else {
+            cache
+                .lookup(&validation_key, &exact(&validation_key), query.values)
+                .filter(|v| {
+                    v.as_array().is_some_and(|xs| {
+                        xs.iter().all(|i| {
+                            i.as_u64()
+                                .is_some_and(|n| (n as usize) < literals.as_array().unwrap().len())
+                        })
+                    })
+                })
+        };
+        if contract.is_none() || invalid.is_none() {
+            progress(if contract.is_some() {
+                SchemaWork::Literals
+            } else {
+                action
+            });
+            let reflect = if contract.is_none() {
+                "contract = builtins.toFile \"yax-option-contract.json\" (builtins.toJSON (removeAttrs result [\"invalid\"]));"
+            } else {
+                ""
+            };
+            let validate = if invalid.is_none() {
+                "inherit (result) invalid;"
+            } else {
+                ""
+            };
+            let expr = format!(
+                "(yaxLocalImport: let yaxLocalPath = _: builtins.abort \"Yax needs a live local path\"; result=({}) (builtins.fromJSON {}); in builtins.trace \"yax-option-recording\" {{ {reflect} {validate} }}) {}",
+                query.expression,
+                quote(&query.args.to_string()),
+                cache.importer
+            );
+            let (result, log) = match self.eval_schema(&expr, true) {
+                Ok(value) => value,
+                Err(e) if self.cancelled.as_ref().is_some_and(|f| f()) => return Err(e),
+                Err(_) => return Ok(None),
+            };
+            let slots = observed_config(&log, query.values.len());
+            let save = |key, value| {
+                cache.remember(key, &exact(key), query.values, slots.as_deref(), value)
+            };
+            if contract.is_none() {
+                let Some(v) = super::cache::Cache::contract(&result["contract"]) else {
+                    return Ok(None);
+                };
+                contract = Some(v);
+                save(&key, &result["contract"]);
+            }
+            if invalid.is_none() {
+                invalid = Some(result["invalid"].clone());
+                save(&validation_key, &result["invalid"]);
+            }
+        }
+        let mut result = contract.unwrap();
+        result["invalid"] = invalid.unwrap();
+        Ok(Some(result))
+    }
+
+    fn eval_schema(&self, expr: &str, pure: bool) -> Result<(Value, Vec<u8>), String> {
         if self.cancelled.as_ref().is_some_and(|f| f()) {
             return Err("check superseded".into());
         }
-        if let Some(report) = &self.schema_reporter {
-            report(&schema.origin);
-        }
         use std::process::Stdio;
-        let child = std::process::Command::new("nix")
+        let mut cmd = if pure {
+            let mut c = std::process::Command::new("nix-instantiate");
+            c.args([
+                "--eval",
+                "--strict",
+                "--json",
+                "--pure-eval",
+                "--log-format",
+                "raw",
+                "--read-write-mode",
+                "--option",
+                "substituters",
+                "",
+                "--option",
+                "tarball-ttl",
+                "4294967295",
+                "-",
+            ]);
+            c
+        } else {
+            let mut c = std::process::Command::new("nix");
+            c.args(["eval", "--offline", "--impure", "--json", "--file", "-"]);
+            c
+        };
+        let child = cmd
             .args([
                 "--extra-experimental-features",
                 "nix-command flakes",
-                "eval",
-                "--offline",
-                "--impure",
-                "--json",
                 "--option",
                 "allow-import-from-derivation",
                 "false",
-                "--file",
-                "-",
+                "--option",
+                "use-registries",
+                "false",
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -622,12 +929,8 @@ impl Project<'_> {
         if !out.status.success() {
             return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
         }
-        let value: Value = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
-        self.schema_cache
-            .borrow_mut()
-            .current
-            .insert(expr, value.clone());
-        Ok(value)
+        let result = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
+        Ok((result, out.stderr))
     }
 }
 

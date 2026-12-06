@@ -43,9 +43,15 @@ impl Documents {
             let flag = flag.clone();
             project.cancelled = Some(Box::new(move || flag.load(Ordering::Acquire)));
         }
-        if let Some(progress) = self.progress.clone() {
-            project.schema_reporter = Some(Arc::new(move |path| {
-                let _ = progress.report(format!("Evaluating Nix options for {}", label(path)));
+        if let Some(token) = self.request_progress.clone() {
+            project.schema_reporter = Some(Arc::new(move |message| {
+                let _ = output(
+                    json!({"jsonrpc":"2.0","method":"$/progress","params":{"token":token,"value":{"kind":"report","message":message}}}),
+                );
+            }));
+        } else if let Some(progress) = self.progress.clone() {
+            project.schema_reporter = Some(Arc::new(move |message| {
+                let _ = progress.report(message);
             }));
         }
         project.schema_cache = self.schema_cache.clone();
@@ -368,8 +374,10 @@ impl Worker {
                             } else {
                                 docs.progress = state.progress.clone();
                             }
+                            docs.request_progress = token.cloned();
                             docs.request_cancel = Some(flag.clone());
                             let value = docs.query(path.as_deref(), &method, &params);
+                            docs.request_progress = None;
                             docs.request_cancel = None;
                             docs.progress = None;
                             if let Some(token) = token {

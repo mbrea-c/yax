@@ -66,7 +66,7 @@ pub struct Artifact {
     pub code: String,
     pub type_only: bool,
 }
-pub(crate) type SchemaReporter = std::sync::Arc<dyn Fn(&Path) + Send + Sync>;
+pub(crate) type SchemaReporter = std::sync::Arc<dyn Fn(String) + Send + Sync>;
 pub(crate) type SchemaCache = std::rc::Rc<std::cell::RefCell<SchemaResults>>;
 
 #[derive(Default)]

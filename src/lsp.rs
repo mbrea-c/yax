@@ -99,6 +99,7 @@ struct Documents {
     >,
     navigation: BTreeMap<PathBuf, navigation::Navigation>,
     progress: Option<std::sync::Arc<progress::Progress>>,
+    request_progress: Option<Value>,
     request_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     background_revision: Option<(std::sync::Arc<std::sync::atomic::AtomicU64>, u64)>,
     checked: BTreeMap<PathBuf, analysis::Checked>,

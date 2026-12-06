@@ -158,6 +158,7 @@ pub(crate) struct Facts {
     pub static_config: Vec<(OptionPath, String)>,
     pub schema_options: BTreeMap<OptionPath, String>,
     pub evaluator: Option<String>,
+    pub evaluator_label: String,
     pub parent: Option<usize>,
     pub destinations: BTreeMap<OptionPath, Destination>,
     pub identity: Option<(PathBuf, String)>,

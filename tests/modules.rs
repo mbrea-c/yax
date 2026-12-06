@@ -758,6 +758,41 @@ fn checked_evaluators_inspect_selected_packages_refinements_and_nested_unions() 
 }
 
 #[test]
+fn persisted_option_types_track_forced_config_and_live_evaluators() {
+    let w = Workspace::new();
+    let src = r#"module Editor { strict: true, name: "laptop" }
+evalModulesWith(import ./eval.nix, { modules: [Editor] })"#;
+    w.write("main.yax", src);
+    w.write("eval.nix", r#"{ modules }: let
+      config = builtins.foldl' (a: m: a // ((m { lib.mkForce = x: x; }).config or {})) {} modules;
+      option = name: { _type = "option"; type = { inherit name; }; };
+    in { options = { strict = option "bool"; name = option (if config.strict then "str" else "bool"); }; }"#);
+    let check = |value: &str| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_yax"))
+            .current_dir(&w.0)
+            .env("XDG_CACHE_HOME", w.0.join("cache"))
+            .env("YAX_TEST_TYPE", value)
+            .args(["check", "main.yax"])
+            .output()
+            .unwrap()
+    };
+    ok(check("str"));
+    w.write("main.yax", &src.replace("strict: true", "strict: false"));
+    fails(check("str"), "expects Bool");
+    w.write("main.yax", src);
+    ok(check("str"));
+    // A runtime-selected builtin can observe a different environment each session.
+    w.write(
+        "eval.nix",
+        r#"_: let b = builtins; name = b.getEnv "YAX_TEST_TYPE";
+      in { options.strict = { _type = "option"; type.name = "bool"; };
+           options.name = { _type = "option"; type = { inherit name; }; }; }"#,
+    );
+    ok(check("str"));
+    fails(check("bool"), "expects Bool");
+}
+
+#[test]
 fn reflects_custom_types_coercions_and_partial_submodule_definitions() {
     let w = Workspace::new();
     w.write("types.nix", "_: { customFlag = _: { name = \"bool\"; }; }");

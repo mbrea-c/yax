@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import queue
 import resource
+import shlex
 import shutil
 import signal
 import statistics
@@ -35,6 +36,8 @@ BUDGETS = {
     "family_definition_after_edit": (75, 5),
     "last_edit_to_diagnostics": (650, 25),
     "cpu_per_edit_burst": (60, 4),
+    "cold_option_diagnostics": (2000, 100),
+    "reopened_option_diagnostics": (650, 25),
 }
 
 
@@ -158,8 +161,10 @@ def busy_format(server, directory, samples):
     shim.write_text("#!/bin/sh\n: > evaluating\nwhile [ ! -f release ]; do sleep 0.05; done\n"
                     "printf '{}\\n'\n")
     shim.chmod(0o755)
+    (directory / "nix-instantiate").symlink_to(shim)
     (directory / "eval.nix").write_text('_: { options.hostname = { _type = "option"; type.name = "str"; }; }')
-    env = {**os.environ, "PATH": str(directory) + os.pathsep + os.environ["PATH"]}
+    env = {**os.environ, "PATH": str(directory) + os.pathsep + os.environ["PATH"],
+           "XDG_CACHE_HOME": str(directory / "cache")}
     with session(server, directory, env) as c:
         doc = c.open(directory / "fleet.yax", FLEET)
         check_initial_diagnostics(c, doc, "fleet fixture")
@@ -179,6 +184,33 @@ def busy_format(server, directory, samples):
                 require(edits and expected in edits[0]["newText"], "missing formatting edit")
         finally:
             (directory / "release").touch()
+
+
+def option_reopen(server, directory, samples):
+    calls = directory / "calls"
+    calls.touch()
+    for name in ("nix", "nix-instantiate"):
+        real = shutil.which(name)
+        require(real, f"missing {name}")
+        shim = directory / name
+        shim.write_text(f'#!/bin/sh\necho eval >> calls\nexec {shlex.quote(real)} "$@"\n')
+        shim.chmod(0o755)
+    (directory / "eval.nix").write_text('_: { options.hostname = import ./type.nix; }')
+    (directory / "type.nix").write_text('{ _type = "option"; type.name = "str"; }')
+    source = 'module Editor { hostname: "laptop" }\nevalModulesWith(import ./eval.nix, { modules: [Editor] })'
+    env = {**os.environ, "PATH": str(directory) + os.pathsep + os.environ["PATH"],
+           "XDG_CACHE_HOME": str(directory / "cache")}
+    counts = {}
+    for metric in ("cold_option_diagnostics", "reopened_option_diagnostics"):
+        before = len(calls.read_text().splitlines())
+        with session(server, directory, env) as c:
+            start = time.perf_counter_ns()
+            doc = c.open(directory / "fleet.yax", source)
+            check_initial_diagnostics(c, doc, metric)
+            samples[metric].append(elapsed(start))
+        counts[metric] = len(calls.read_text().splitlines()) - before
+    require(counts["cold_option_diagnostics"] > 0, "cold option benchmark never reached Nix")
+    return counts
 
 
 def editing(server, directory, samples):
@@ -327,20 +359,29 @@ def main():
         baseline = prior["metrics"]
     samples = {name: [] for name in BUDGETS}
     errors = []
+    option_evaluations = {}
     signal.signal(signal.SIGALRM, scenario_timeout)
-    for run in (busy_format, editing, family_navigation, typing):
+    for run in (busy_format, editing, family_navigation, typing, option_reopen):
         try:
             signal.alarm(45)
             with tempfile.TemporaryDirectory(prefix="yax-bench-") as directory:
-                run(server, Path(directory).resolve(), samples)
+                counts = run(server, Path(directory).resolve(), samples)
+                if counts is not None:
+                    option_evaluations = counts
         except (OSError, RuntimeError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
             errors.append(f"{run.__name__}: {error}")
         finally:
             signal.alarm(0)
     metrics, failures = report(samples, baseline)
+    if option_evaluations:
+        cold = option_evaluations["cold_option_diagnostics"]
+        warm = option_evaluations["reopened_option_diagnostics"]
+        print(f"\nOption evaluations across editor sessions: {cold} cold, {warm} after reopening.")
+        if warm:
+            failures.append(f"unchanged editor reopen ran {warm} Nix option evaluations (budget 0)")
     if args.json:
         args.json.write_text(json.dumps({"workload": workload, "metrics": metrics, "errors": errors,
-                                         "budget_failures": failures}, indent=2) + "\n")
+                                         "option_evaluations": option_evaluations, "budget_failures": failures}, indent=2) + "\n")
     for error in errors + failures:
         print(f"\n**Benchmark failed** — {error}", flush=True)
     return bool(errors or (failures and not args.record_only))

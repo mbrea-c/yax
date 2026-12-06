@@ -27,7 +27,9 @@ exit 1
 "#,
     );
     std::fs::set_permissions(w.0.join("bin/nix"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink("nix", w.0.join("bin/nix-instantiate")).unwrap();
     let mut cmd = Client::command(&w, &["lsp"]);
+    cmd.env("XDG_CACHE_HOME", w.0.join("cache"));
     let path = std::env::var_os("PATH").unwrap();
     let paths = std::iter::once(w.0.join("bin")).chain(std::env::split_paths(&path));
     cmd.env("PATH", std::env::join_paths(paths).unwrap());
@@ -57,6 +59,16 @@ exit 1
     let begin = client.read();
     assert_eq!(begin["params"]["token"], *token);
     assert_eq!(begin["params"]["value"]["kind"], "begin");
+    let message = begin["params"]["value"]["message"].as_str().unwrap();
+    for detail in [
+        "Inspecting option contracts",
+        "Editor",
+        "import ./eval.nix",
+        "fleet.yax",
+        "hostname",
+    ] {
+        assert!(message.contains(detail), "{message}");
+    }
     for version in 2..=10 {
         client.send(json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":uri.as_str(),"version":version},"contentChanges":[{"text":version.to_string()}]}}));
     }
@@ -140,34 +152,46 @@ fn a_body_edit_rechecks_its_importer_and_leaves_unrelated_buffers_cached() {
 
 #[cfg(unix)]
 #[test]
-fn schema_queries_are_reused_across_unsaved_edits_and_refreshed_on_disk_changes() {
+fn reopens_reuse_option_contracts_and_edits_invalidate_their_dependencies() {
     use std::os::unix::fs::PermissionsExt;
     let w = Workspace::new();
     let path = std::env::var_os("PATH").unwrap();
-    let nix = std::env::split_paths(&path)
-        .map(|p| p.join("nix"))
-        .find(|p| p.is_file())
-        .unwrap();
-    w.write(
-        "bin/nix",
-        "#!/bin/sh\necho eval >> calls\nexec \"$TEST_NIX\" \"$@\"\n",
-    );
-    std::fs::set_permissions(w.0.join("bin/nix"), std::fs::Permissions::from_mode(0o755)).unwrap();
-    let mut cmd = Client::command(&w, &["lsp"]);
-    cmd.env("TEST_NIX", nix).env(
-        "PATH",
-        std::env::join_paths(std::iter::once(w.0.join("bin")).chain(std::env::split_paths(&path)))
+    for binary in ["nix", "nix-instantiate"] {
+        let real = std::env::split_paths(&path)
+            .map(|p| p.join(binary))
+            .find(|p| p.is_file())
+            .unwrap();
+        let shim = format!("bin/{binary}");
+        w.write(
+            &shim,
+            &format!(
+                "#!/bin/sh\necho {binary} >> calls\ncat > last-query\nexec '{}' \"$@\" < last-query\n",
+                real.display()
+            ),
+        );
+        std::fs::set_permissions(w.0.join(shim), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let start = || {
+        let mut cmd = Client::command(&w, &["lsp"]);
+        cmd.env("XDG_CACHE_HOME", w.0.join("cache")).env(
+            "PATH",
+            std::env::join_paths(
+                std::iter::once(w.0.join("bin")).chain(std::env::split_paths(&path)),
+            )
             .unwrap(),
-    );
-    let mut client = Client::start(cmd);
+        );
+        Client::start(cmd)
+    };
+    let mut client = start();
+    w.write("eval.nix", "_: { options.hostname = import ./type.nix; }");
     w.write(
-        "eval.nix",
-        r#"_: { options.hostname = { _type = "option"; type.name = "str"; }; }"#,
+        "type.nix",
+        r#"{ _type = "option"; type = {name = "strMatching"; check = v: v == "laptop";}; }"#,
     );
     let src = r#"module Editor { hostname: "laptop" }
 evalModulesWith(import ./eval.nix, { modules: [Editor] })"#;
     let uri = Url::from_file_path(w.0.join("main.yax")).unwrap();
-    let evaluator = Url::from_file_path(w.0.join("eval.nix")).unwrap();
+    let evaluator = Url::from_file_path(w.0.join("type.nix")).unwrap();
     client.send(json!({"id":0,"method":"initialize","params":{"capabilities":{"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":true}}}}}));
     client.until(|f| f["id"] == 0);
     client.send(json!({"method":"initialized","params":{}}));
@@ -175,6 +199,15 @@ evalModulesWith(import ./eval.nix, { modules: [Editor] })"#;
     assert_eq!(watch["method"], "client/registerCapability");
     client.send(json!({"id":watch["id"],"result":null}));
     client.send(open(&uri, src));
+    client.send(json!({"id":3,"method":"textDocument/hover","params":{"textDocument":{"uri":uri.as_str()},"position":{"line":0,"character":17},"workDoneToken":"checking-hostname"}}));
+    let hover = client.until(|f| f["id"] == 3);
+    assert!(hover.iter().any(|f| {
+        f["params"]["token"] == "checking-hostname"
+            && f["params"]["value"]["kind"] == "report"
+            && f["params"]["value"]["message"]
+                .as_str()
+                .is_some_and(|s| s.contains("hostname"))
+    }));
     let diagnostics = |c: &Client| {
         c.until(|f| f["method"] == "textDocument/publishDiagnostics")
             .pop()
@@ -183,7 +216,10 @@ evalModulesWith(import ./eval.nix, { modules: [Editor] })"#;
     };
     assert_eq!(diagnostics(&client), json!([]));
     let calls = w.read("calls");
-    assert!(!calls.is_empty());
+    assert_eq!(
+        calls, "nix-instantiate\n",
+        "one cold query should check both the contract and the literal"
+    );
     client.send(json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":uri.as_str(),"version":2},"contentChanges":[{"text":format!("{src}\n# editing")}]}}));
     assert_eq!(diagnostics(&client), json!([]));
     client.send(super::editing::request(
@@ -198,12 +234,43 @@ evalModulesWith(import ./eval.nix, { modules: [Editor] })"#;
         "String"
     );
     assert_eq!(w.read("calls"), calls, "same evaluator query ran again");
-    w.write(
-        "eval.nix",
-        r#"_: { options.hostname = { _type = "option"; type.name = "bool"; }; }"#,
+    client.send(shutdown()[0].clone());
+    client.until(|f| f["id"] == 50);
+    client.send(shutdown()[1].clone());
+    drop(client);
+    let mut client = start();
+    client.send(json!({"id":0,"method":"initialize", "params":{}}));
+    client.until(|f| f["id"] == 0);
+    client.send(open(&uri, src));
+    assert_eq!(diagnostics(&client), json!([]));
+    assert_eq!(
+        w.read("calls"),
+        calls,
+        "reopening in a fresh server evaluated Nix"
     );
+    let reflection = "contract = builtins.toFile";
+    assert!(w.read("last-query").contains(reflection));
+    client.send(json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":uri.as_str(),"version":2},"contentChanges":[{"text":src.replace("laptop","desktop")}]}}));
+    assert!(
+        diagnostics(&client)[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("rejects literal")
+    );
+    let literal_query = w.read("last-query");
+    assert!(literal_query.contains("inherit (result) invalid;"));
+    assert!(
+        !literal_query.contains(reflection),
+        "literal edit also reevaluated the option contract"
+    );
+    w.write("type.nix", r#"{ _type = "option"; type.name = "bool"; }"#);
     client.send(json!({"method":"workspace/didChangeWatchedFiles","params":{"changes":[{"uri":evaluator.as_str(),"type":2}]}}));
-    assert!(!diagnostics(&client).as_array().unwrap().is_empty());
+    assert!(
+        diagnostics(&client)[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("expects Bool")
+    );
     assert!(w.read("calls").len() > calls.len());
     client.send(shutdown()[0].clone());
     client.until(|f| f["id"] == 50);

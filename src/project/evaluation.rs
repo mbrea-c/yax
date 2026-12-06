@@ -5,6 +5,7 @@ use crate::check::{
 };
 use crate::syntax::Error;
 
+mod cache;
 mod families;
 mod foreign;
 use families::FamilyInstance;
@@ -105,11 +106,13 @@ impl Project<'_> {
         report: &mut ReportType<'_>,
         partial: bool,
     ) -> Result<(), Diagnostic> {
-        let schema = self
-            .facts
-            .get(root)
-            .and_then(|f| f.evaluator.as_ref())
-            .map(|e| foreign::Schema::new(&root.0, e.clone()));
+        let schema = self.facts.get(root).and_then(|f| {
+            Some(foreign::Schema::new(
+                &root.0,
+                f.evaluator.clone()?,
+                f.evaluator_label.clone(),
+            ))
+        });
         let mut instance = Instance {
             // A module value can still be selected by a family. A concrete
             // evaluator call has no enclosing inventory row.
@@ -627,7 +630,7 @@ impl Project<'_> {
                 checked.scopes.entry(node.clone()).or_default().push(scope);
             }
         }
-        self.refine_foreign_writes(instance, checked)?;
+        self.refine_foreign_writes(instance, prefix, checked)?;
         let mut grouped = BTreeMap::<_, Vec<_>>::new();
         for (node, write) in &instance.writes {
             let name = dotted(prefix, &write.path);

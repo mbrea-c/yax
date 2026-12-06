@@ -631,13 +631,17 @@ impl Project<'_> {
                 args.entry(n.into()).or_insert(Type::Dyn);
             }
             let schema = if let Some(expr) = &d.evaluator {
-                Some(foreign::Schema::new(&f.origin.0, expr.clone()))
+                Some(foreign::Schema::new(
+                    &f.origin.0,
+                    expr.clone(),
+                    format!("family {}", f.name),
+                ))
             } else {
                 instance
                     .schema
                     .as_ref()
                     .filter(|_| instance.foreign_destinations.contains(path))
-                    .map(|s| s.child(path))
+                    .map(|s| s.family_child(path, &f.name))
             };
             if d.evaluator.is_none() {
                 args.insert("name".into(), Type::String);

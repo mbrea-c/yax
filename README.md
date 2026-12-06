@@ -490,8 +490,17 @@ at that destination.
 The example passes the module list to the pinned `nixpkgs.lib.nixosSystem`
 and imports the pinned Home Manager NixOS module in the system family. Removing
 that import makes the home destination invalid. Yax queries the evaluator's
-option metadata for the paths used by the program and caches queries within a
-project check. Foreign modules must expose a uniform schema for a family.
+option metadata for the paths used by the program. The checker stores contracts
+from pure evaluations as JSON in the Nix store. Its index under
+`$XDG_CACHE_HOME/yax/option-contracts` (by default `~/.cache/yax/option-contracts`)
+lets a fresh CLI or editor process reuse a contract without starting Nix.
+The key covers the locked inputs, module composition, evaluator arguments,
+requested option shapes, and contents of supported local Nix imports, including
+their transitive imports. The checker tests whether a contract depends on
+configuration values and includes them in its key when needed. It caches
+literal predicate results separately. A store garbage collection can reclaim
+a contract. The next check recreates it. Evaluators that need live files or
+environment variables use the ordinary Nix query. Foreign modules must expose a uniform schema for a family.
 Unsupported foreign option types and reads through an unknown `apply` cannot
 be certified. Nix still evaluates option values, priorities, and merge functions.
 
@@ -690,7 +699,10 @@ server with the command `["yax", "lsp"]`. The server checks unsaved buffers,
 including imports open in the same editor. Formatting runs independently of
 package checking and Nix evaluation. After a pause in typing, the server checks
 affected documents in the background. Clients with LSP work-done progress can
-show the file being checked or the package being indexed.
+show the family or evaluator, its destination, and the option paths being
+inspected. For example, a Home Manager query can name the `Homes` family,
+`programs.zsh.syntaxHighlighting`, and the specific `enable` option. Progress
+also identifies literal predicate checks and write-type refinements.
 
 | Editor operation | Yax support |
 | --- | --- |
@@ -808,6 +820,8 @@ CPU is total server CPU time, including startup, divided by the number of bursts
 | Cross-file family definition after an edit | 75 ms p95 |
 | Final edit to diagnostics | 650 ms p95 |
 | Server CPU per eight-edit burst | 60 ms mean |
+| First diagnostics with a cold option cache (small local evaluator) | 2 s |
+| Same document reopened in a new server | 650 ms, zero Nix option evaluations |
 
 GitHub Actions runs the benchmarks on pull requests and pushes to `main`.
 When the pull request base contains the suite, CI builds both revisions on the

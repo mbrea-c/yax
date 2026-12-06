@@ -1,0 +1,324 @@
+//! Persistent results are produced by pure Nix. Mutable native imports are
+//! captured by content, including their static imports. Live/impure evaluators
+//! continue through the ordinary checker and are never published as pure results.
+use super::*;
+use crate::check::quote;
+use rnix::SyntaxKind::{
+    NODE_APPLY, NODE_ATTRPATH, NODE_IDENT, NODE_PATH, NODE_SELECT, NODE_STRING,
+};
+use serde_json::Value;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+pub(super) struct Cache {
+    dir: PathBuf,
+    pub importer: String,
+}
+
+#[derive(Default)]
+struct Imports {
+    files: BTreeMap<PathBuf, usize>,
+    visiting: BTreeSet<PathBuf>,
+    bindings: Vec<String>,
+}
+
+impl Imports {
+    fn file(&mut self, path: &Path) -> Option<usize> {
+        let path = if path.is_dir() {
+            path.join("default.nix")
+        } else {
+            path.to_owned()
+        };
+        if path.extension()? != "nix" || self.visiting.len() >= 64 {
+            return None;
+        }
+        if let Some(id) = self.files.get(&path) {
+            return Some(*id);
+        }
+        if !self.visiting.insert(path.clone()) {
+            return None;
+        }
+        let source = fs::read_to_string(&path).ok()?;
+        let parsed = rnix::Root::parse(&source);
+        // The importer is a closed Nix expression. Reserve its only lexical
+        // bindings so inlining cannot capture names from the native module.
+        if !parsed.errors().is_empty() || source.contains("__yaxSchemaSource") {
+            return None;
+        }
+        let mut expression = String::new();
+        let mut end = 0;
+        for node in parsed.syntax().descendants() {
+            if node.kind() == NODE_IDENT {
+                let name = node.text().to_string();
+                // A dynamic lookup (including an alias for the whole builtin
+                // set) can hide an environment read behind an arbitrary name.
+                if name == "builtins" {
+                    let select = node.parent()?;
+                    if select.kind() != NODE_SELECT
+                        || select.children().next()? != node
+                        || !select
+                            .children()
+                            .find(|n| n.kind() == NODE_ATTRPATH)?
+                            .children()
+                            .next()
+                            .is_some_and(|k| k.kind() == NODE_IDENT)
+                    {
+                        return None;
+                    }
+                }
+                let name = name.trim_start_matches("__");
+                // These operations can observe the checkout, source locations,
+                // environment, or clock. Keep their existing live semantics.
+                if matches!(
+                    name,
+                    "getEnv"
+                        | "currentTime"
+                        | "currentSystem"
+                        | "curPos"
+                        | "readFile"
+                        | "readDir"
+                        | "readFileType"
+                        | "pathExists"
+                        | "path"
+                        | "findFile"
+                        | "toPath"
+                        | "storePath"
+                        | "unsafeGetAttrPos"
+                        | "scopedImport"
+                        | "nixPath"
+                        | "getFlake"
+                        | "fetchTree"
+                ) {
+                    return None;
+                }
+                if name == "import" {
+                    let parent = node.parent()?;
+                    if parent.kind() != NODE_APPLY || parent.children().nth(1)?.kind() != NODE_PATH
+                    {
+                        return None;
+                    }
+                }
+            }
+            if node.kind() != NODE_PATH {
+                continue;
+            }
+            let literal = node.text().to_string();
+            let apply = node.parent()?;
+            if apply.kind() != NODE_APPLY
+                || apply.children().next()?.text() != "import"
+                || literal.contains("${")
+                || !(literal.starts_with("./") || literal.starts_with("../"))
+            {
+                return None;
+            }
+            let child = self.file(&path.parent()?.join(literal).canonicalize().ok()?)?;
+            let range = apply.text_range();
+            expression.push_str(&source[end..usize::from(range.start())]);
+            expression.push_str(&format!("(__yaxSchemaSource{child})"));
+            end = usize::from(range.end());
+        }
+        expression.push_str(&source[end..]);
+        let id = self.bindings.len();
+        self.bindings
+            .push(format!("__yaxSchemaSource{id} = (\n{expression}\n);"));
+        self.visiting.remove(&path);
+        self.files.insert(path, id);
+        Some(id)
+    }
+}
+
+impl Cache {
+    pub fn new(expressions: &[&str], ctx: &crate::modules::Context) -> Option<Self> {
+        // A local flake input may have changed since it was locked. The live
+        // fetcher must still check its narHash before we reuse its answers.
+        if ctx.nix_lock["nodes"].as_object().is_some_and(|nodes| {
+            nodes.values().any(|n| {
+                n.get("locked")
+                    .is_some_and(|l| l["narHash"].as_str().is_none() || l["type"] == "path")
+            })
+        }) {
+            return None;
+        }
+        let dir = std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?
+            .join("yax/option-contracts/v1");
+        let mut imports = Imports::default();
+        let mut paths = BTreeMap::new();
+        // Large fleets have thousands of ordinary config values but often a
+        // single local adapter. Only parse fragments that actually mention an import.
+        for &expr in expressions
+            .iter()
+            .filter(|expr| expr.contains("yaxLocalImport"))
+        {
+            let parsed = rnix::Root::parse(expr);
+            if !parsed.errors().is_empty() {
+                return None;
+            }
+            for node in parsed
+                .syntax()
+                .descendants()
+                .filter(|n| n.kind() == NODE_APPLY)
+            {
+                let mut children = node.children();
+                let fun = children.next()?;
+                if fun.kind() != NODE_IDENT {
+                    continue;
+                }
+                let fun = fun.text().to_string();
+                if fun != "yaxLocalImport" {
+                    continue;
+                }
+                let arg = children.next()?;
+                if arg.kind() != NODE_STRING {
+                    return None;
+                }
+                let path: String =
+                    serde_json::from_str(&arg.text().to_string().replace("\\${", "${")).ok()?;
+                let id = imports.file(Path::new(&path))?;
+                paths.insert(path, id);
+            }
+        }
+        let names = paths
+            .iter()
+            .map(|(p, id)| format!("{} = __yaxSchemaSource{id};", quote(p)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let importer = format!(
+            "(let {} in p: ({{ {names} }}).${{p}})",
+            imports.bindings.join(" ")
+        );
+        Some(Self { dir, importer })
+    }
+
+    pub fn key(&self, context: &str, args: &Value) -> String {
+        let mut h = blake3::Hasher::new();
+        // A Nix upgrade or a change of store can change evaluation semantics.
+        for name in [
+            "NIX_CONFIG",
+            "NIX_REMOTE",
+            "NIX_STORE_DIR",
+            "NIX_USER_CONF_FILES",
+        ] {
+            let value = std::env::var_os(name).unwrap_or_default();
+            h.update(&(value.len() as u64).to_le_bytes());
+            h.update(value.as_encoded_bytes());
+        }
+        if let Some(exe) = std::env::var_os("PATH").and_then(|paths| {
+            std::env::split_paths(&paths).find_map(|p| {
+                fs::metadata(p.join("nix-instantiate"))
+                    .ok()
+                    .filter(|m| m.is_file())
+            })
+        }) {
+            for n in [
+                exe.dev(),
+                exe.ino(),
+                exe.size(),
+                exe.mtime() as u64,
+                exe.mtime_nsec() as u64,
+            ] {
+                h.update(&n.to_le_bytes());
+            }
+        }
+        for part in [&self.importer, context, &args.to_string()] {
+            h.update(&(part.len() as u64).to_le_bytes());
+            h.update(part.as_bytes());
+        }
+        h.finalize().to_hex().to_string()
+    }
+
+    /// The last observed subset lets a change to an unrelated RHS reuse this
+    /// result. Keep an exact key too, since different family variants can
+    /// exercise different branches of the same Nix module.
+    pub fn lookup(&self, key: &str, exact: &str, values: &[String]) -> Option<Value> {
+        if let Some(value) = self.read(exact) {
+            return Some(value);
+        }
+        let entry = self.read(key)?;
+        let slots: Vec<usize> = serde_json::from_value(entry["slots"].clone()).ok()?;
+        let observed = Self::observed_key(values, &slots)?;
+        if entry["observed"] != observed {
+            return None;
+        }
+        // Remember this variant even if a later query replaces the shared entry.
+        let value = entry.get("value")?;
+        self.write(exact, value);
+        Some(value.clone())
+    }
+
+    pub fn remember(
+        &self,
+        key: &str,
+        exact: &str,
+        values: &[String],
+        slots: Option<&[usize]>,
+        value: &Value,
+    ) {
+        self.write(exact, value);
+        if let Some(slots) = slots
+            && let Some(observed) = Self::observed_key(values, slots)
+        {
+            self.write(
+                key,
+                &serde_json::json!({ "slots": slots, "observed": observed, "value": value }),
+            );
+        }
+    }
+
+    fn observed_key(values: &[String], slots: &[usize]) -> Option<String> {
+        let mut h = blake3::Hasher::new();
+        for &index in slots {
+            let value = values.get(index)?;
+            h.update(&(value.len() as u64).to_le_bytes());
+            h.update(value.as_bytes());
+        }
+        Some(h.finalize().to_hex().to_string())
+    }
+
+    pub fn contract(path: &Value) -> Option<Value> {
+        let store = std::env::var_os("NIX_STORE_DIR")
+            .map_or_else(|| PathBuf::from("/nix/store"), PathBuf::from);
+        let path = Path::new(path.as_str()?);
+        if path.parent()? != store
+            || !path
+                .file_name()?
+                .to_str()?
+                .ends_with("-yax-option-contract.json")
+        {
+            return None;
+        }
+        // A relocated local store exposes logical store paths in Nix values.
+        let remote = std::env::var("NIX_REMOTE").unwrap_or_default();
+        let root = remote.strip_prefix("local?").and_then(|params| {
+            url::form_urlencoded::parse(params.as_bytes())
+                .find(|(key, _)| key == "root")
+                .map(|(_, root)| PathBuf::from(root.into_owned()))
+        });
+        let physical = root.map_or_else(
+            || path.to_owned(),
+            |r| r.join(path.strip_prefix("/").unwrap()),
+        );
+        let value: Value = serde_json::from_slice(&fs::read(physical).ok()?).ok()?;
+        (value["paths"].is_array() && value["args"].is_array() && value["packages"].is_array())
+            .then_some(value)
+    }
+
+    pub fn read(&self, key: &str) -> Option<Value> {
+        serde_json::from_slice(&fs::read(self.dir.join(key)).ok()?).ok()
+    }
+    pub fn write(&self, key: &str, value: &Value) {
+        let write = || -> std::io::Result<()> {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&self.dir)?;
+            let tmp = crate::prepare::Scratch::new(&self.dir)?;
+            let path = tmp.0.join("result");
+            fs::write(&path, serde_json::to_vec(value)?)?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+            fs::rename(path, self.dir.join(key))
+        };
+        let _ = write();
+    }
+}
