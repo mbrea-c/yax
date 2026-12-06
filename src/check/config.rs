@@ -3,8 +3,7 @@ use super::*;
 mod families;
 mod rows;
 pub(crate) mod selection;
-use crate::modules::{discover_from, source, source_path};
-use crate::parser::parse;
+use crate::modules::source_path;
 use selection::Selection;
 
 pub(crate) type Node = (PathBuf, usize);
@@ -354,7 +353,7 @@ impl Checker<'_> {
             composes: m.freeform.is_some()
                 || m.options.is_some()
                 || !m.imports.is_empty()
-                || !m.discoveries.is_empty(),
+                || !m.namespace_imports.is_empty(),
             params: m.params.iter().map(|p| p.key.name.clone()).collect(),
             requested: m
                 .pattern
@@ -499,29 +498,14 @@ impl Checker<'_> {
             ));
             facts.imports.push((target, expr.span.clone()));
         }
-        for (dir, span) in &m.discoveries {
-            for path in discover_from(
-                self.path,
-                self.context.root.as_deref(),
-                dir,
-                span,
-                self.buffers,
-            )? {
-                let text = source(self.buffers, &path)?;
-                let file = parse(&text).map_err(|e| {
-                    Error::at(span.clone(), format!("{}: {}", path.display(), e.message))
-                })?;
-                for (n, decl) in &file.config_modules {
-                    if file.public.contains(n) {
-                        facts
-                            .imports
-                            .push((Some((path.clone(), decl.span.start)), span.clone()));
-                        imports.push(format!(
-                            "{{ native = true; value = {}; }}",
-                            self.reference(&path, n)
-                        ));
-                    }
-                }
+        for (namespace, span) in &m.namespace_imports {
+            for (qualified, site) in self.context.modules_in(self.path, namespace, span)? {
+                let path = site.path(self.context);
+                facts
+                    .imports
+                    .push((Some((path.clone(), site.start)), span.clone()));
+                let value = self.reference(&path, qualified.last().unwrap());
+                imports.push(format!("{{ native = true; value = {value}; }}"));
             }
         }
         let mut whole = "yaxArgs".to_owned();

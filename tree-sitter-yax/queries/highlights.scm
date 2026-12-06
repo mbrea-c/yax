@@ -11,11 +11,13 @@
 ["type" "interface" "extends" "enum" "struct" "impl" "dyn" "for"] @keyword.type
 (config_module_declaration name: (identifier) @type.definition)
 (module_declaration name: (identifier) @module)
+(module_declaration "recursive" @keyword)
 (module_reference ["pkg" "input"] @module)
 (module_reference (identifier) @type)
 ((module_reference (module_reference (identifier) @module))
   (#set! priority 105))
 (module_path ["pkg" "input" (identifier)] @module)
+(module_namespace (identifier) @module)
 (family_declaration name: (identifier) @type.definition)
 (family_declaration "for" @keyword.repeat)
 (family_declaration "within" (identifier) @type)
@@ -24,7 +26,7 @@
 (family_contribution name: (identifier) @type)
 (row_parameter name: (identifier) @variable.parameter)
 ["param" "requires" "when" "family" "params" "within" "at" "entrypoint" "using" "contribute"] @keyword
-["module" "modules" "discover" "pub" "mod" "from" "let" "in" "as"] @keyword
+["module" "modules" "pub" "mod" "from" "let" "in" "as"] @keyword
 ["if" "then" "else" "match"] @keyword.conditional
 "import" @keyword.import
 ["::" "=" "->" "=>" "+" "++" "==" "!=" "&" "|" "?" "@"] @operator

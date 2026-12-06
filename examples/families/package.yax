@@ -1,8 +1,11 @@
 pub mod fleet;
 
+pub recursive mod features;
+
+pub recursive mod users;
+
 {
   package.name: "editor-fleet",
-  package.discover: [./features, ./users],
   inputs.nixpkgs: {
     kind: "flake",
     url: "github:NixOS/nixpkgs/nixos-unstable",

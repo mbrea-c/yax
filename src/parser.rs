@@ -287,6 +287,15 @@ pub const ATTR_ASSIGNMENT: &str = "expected ':' for an attribute value, found '=
 pub const KEYWORDS: &[&str] = &[
     "type", "let", "in", "if", "then", "else", "true", "false", "as", "import", "enum", "match",
 ];
+pub(crate) fn is_identifier(text: &str) -> bool {
+    let mut bytes = text.bytes();
+    bytes
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+        && bytes.all(|c| c.is_ascii_alphanumeric() || b"_'-".contains(&c))
+        && !KEYWORDS.contains(&text)
+}
+
 pub const BUILTIN_TYPES: &[&str] = &[
     "Bool", "Int", "Float", "String", "Path", "Package", "Json", "List", "Attrs", "Dyn", "Module",
 ];
@@ -379,19 +388,28 @@ pub fn parse_tokens(tokens: Vec<Token<'_>>, mark: &mut dyn FnMut(usize, NameRole
                 matches!(
                     t.text,
                     "mod" | "module" | "type" | "interface" | "enum" | "struct" | "import"
-                )
+                ) || t.text == "recursive" && p.tokens.get(p.i + 2).is_some_and(|t| t.text == "mod")
             });
         if published {
             let token = p.bump();
             (p.mark)(token.span.start, NameRole::Keyword);
         }
+        let recursive =
+            p.cur().text == "recursive" && p.tokens.get(p.i + 1).is_some_and(|t| t.text == "mod");
+        if recursive {
+            p.expect_marked("recursive", NameRole::Keyword)?;
+        }
         let next = p.tokens.get(p.i + 1);
         match p.cur().text {
-            "mod" if next.is_some_and(|t| t.kind == Kind::Word) => {
-                let token = p.bump();
-                (p.mark)(token.span.start, NameRole::Keyword);
+            "mod" if recursive || next.is_some_and(|t| t.kind == Kind::Word) => {
+                p.expect_marked("mod", NameRole::Keyword)?;
                 let key = p.named_key(NameRole::Namespace)?;
-                if modules.insert(key.name.clone(), published).is_some() {
+                let declaration = FileModule {
+                    public: published,
+                    recursive,
+                    span: key.span.clone(),
+                };
+                if modules.insert(key.name.clone(), declaration).is_some() {
                     return Err(Error::at(
                         key.span,
                         format!("duplicate module {}", key.name),
@@ -604,7 +622,7 @@ struct ModuleStatements {
     families: Vec<Family>,
     contributions: Vec<(AttributeKey, Expr)>,
     imports: Vec<Expr>,
-    discoveries: Vec<(String, Span)>,
+    namespace_imports: Vec<(Vec<String>, Span)>,
 }
 
 struct Parser<'a, 'm> {
@@ -1225,21 +1243,23 @@ impl<'a> Parser<'a, '_> {
                     .get(self.i + 1)
                     .is_some_and(|t| t.text == "modules")
             {
-                let op = self.bump();
-                (self.mark)(op.span.start, NameRole::Keyword);
-                let modules = self.bump();
-                (self.mark)(modules.span.start, NameRole::Keyword);
-                if op.text == "discover" {
+                if self.cur().text == "discover" {
+                    return Err(self.error("use `import modules from` with a module namespace"));
+                }
+                self.expect_marked("import", NameRole::Keyword)?;
+                self.expect_marked("modules", NameRole::Keyword)?;
+                if self.cur().text == "from" {
+                    self.expect_marked("from", NameRole::Keyword)?;
                     let start = self.cur().span.start;
-                    (self.mark)(start, NameRole::Keyword);
-                    self.expect("from")?;
-                    if self.cur().kind != Kind::Path {
-                        return Err(self.error("expected a discovery directory"));
+                    let mut path = vec![self.name(NameRole::Namespace)?];
+                    while self.take("::") {
+                        path.push(self.name(NameRole::Namespace)?);
                     }
-                    let path = self.bump();
-                    statements
-                        .discoveries
-                        .push((path.text.to_owned(), path.span));
+                    if path == ["input"] {
+                        return Err(self.error("expected an input name after input::"));
+                    }
+                    let span = start..self.tokens[self.i - 1].span.end;
+                    statements.namespace_imports.push((path, span));
                 } else {
                     self.expect("[")?;
                     statements.imports.extend(self.list_items()?);
@@ -1617,7 +1637,7 @@ impl<'a> Parser<'a, '_> {
             families: statements.families,
             contributions: statements.contributions,
             imports: statements.imports,
-            discoveries: statements.discoveries,
+            namespace_imports: statements.namespace_imports,
             freeform,
             options,
             config: config.unwrap_or(Expr {

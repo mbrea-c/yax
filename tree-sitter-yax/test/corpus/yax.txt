@@ -686,9 +686,11 @@ type Counts = Attrs<Int>;
 Configuration declarations, discovery, imports and lexical modules
 ====================
 
+pub recursive mod modules;
 pub module pkg::shell::Root({ config, ... }: ProjectArgs) {
   import modules [input::policy::Schema];
-  discover modules from ./modules;
+  import modules from pkg::shell::features;
+  import modules from other::tools;
   home: module { greeting: config.banner },
 }
 pkg::shell::Root
@@ -696,6 +698,7 @@ pkg::shell::Root
 ---
 
 (source_file
+  (module_declaration (identifier))
   (config_module_declaration
     (qualified_name
       (identifier)
@@ -716,8 +719,10 @@ pkg::shell::Root
             (module_reference
               (identifier))
             (identifier))))
-      (module_discovery
-        (path))
+      (module_import
+        (module_namespace (module_path (identifier) (identifier))))
+      (module_import
+        (module_namespace (identifier) (identifier)))
       (attribute
         (attribute_path
           (identifier))

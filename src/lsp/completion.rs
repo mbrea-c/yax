@@ -170,7 +170,52 @@ impl Documents {
         let at = word.start;
         let mut items = BTreeMap::new();
         let member = index.member_at(at);
-        if let Some((base, _, access)) = member {
+        let namespace = index.nodes.iter().find_map(|e| {
+            let Form::Module(m) = &e.form else {
+                return None;
+            };
+            let (parts, _) = m
+                .namespace_imports
+                .iter()
+                .find(|(_, span)| span.contains(&at))?;
+            let i = parts.iter().position(|n| n == "yaxEditorCursor")?;
+            Some(&parts[..i])
+        });
+        if let Some(parts) = namespace {
+            let owner = crate::modules::package_root(path)?;
+            let cached = self.contexts.borrow();
+            let recovered;
+            let ctx = if let Some(ctx) = cached.get(owner) {
+                ctx
+            } else {
+                let mut buffers = self.text.clone();
+                buffers.insert(path.to_owned(), probe.clone());
+                recovered = Project::in_workspace(&buffers, path, self.root.as_deref())
+                    .ok()?
+                    .context;
+                &recovered
+            };
+            let mut suggest = |name: &str| {
+                items.insert(name.to_owned(), (9, "module namespace".into()));
+            };
+            if parts.is_empty() {
+                suggest("pkg");
+                if !ctx.input_roots.is_empty() {
+                    suggest("input");
+                }
+            }
+            if let Some(parent) = ctx.qualify_namespace(path, parts) {
+                for path in ctx
+                    .namespaces
+                    .range(parent.clone()..)
+                    .take_while(|p| p.starts_with(&parent))
+                {
+                    if let Some(child) = path.get(parent.len()) {
+                        suggest(child);
+                    }
+                }
+            }
+        } else if let Some((base, _, access)) = member {
             if access == Some(MethodAccess::Unbound)
                 && let Form::Var(name) = &base.form
                 && let Some(TypeForm::Enum(e)) = file.aliases.get(name).map(|a| &a.form)

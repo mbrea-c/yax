@@ -366,10 +366,17 @@ pub struct ImplBlock {
     pub methods: Vec<Method>,
 }
 #[derive(Debug)]
+pub struct FileModule {
+    pub public: bool,
+    pub recursive: bool,
+    pub span: Span,
+}
+
+#[derive(Debug)]
 pub struct File {
     pub config_modules: BTreeMap<String, Expr>,
     pub implementations: Vec<ImplBlock>,
-    pub modules: BTreeMap<String, bool>,
+    pub modules: BTreeMap<String, FileModule>,
     pub public: std::collections::BTreeSet<String>,
     pub public_paths: BTreeMap<String, PublicPath>,
     pub imports: Vec<TypeImport>,
@@ -525,7 +532,7 @@ pub struct ConfigModule {
     pub pattern: Pattern,
     pub contract: Option<Annotation>,
     pub imports: Vec<Expr>,
-    pub discoveries: Vec<(String, Span)>,
+    pub namespace_imports: Vec<(Vec<String>, Span)>,
     pub freeform: Option<Expr>,
     pub options: Option<Expr>,
     pub config: Expr,

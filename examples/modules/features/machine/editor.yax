@@ -1,4 +1,4 @@
-pub module pkg::machine::Editor {
+pub module Editor {
   import modules [pkg::schema::Shared];
 
   homes.alice: module({ config, ... }) {

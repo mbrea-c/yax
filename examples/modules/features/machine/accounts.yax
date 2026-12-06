@@ -1,4 +1,4 @@
-pub module pkg::machine::Accounts {
+pub module Accounts {
   import modules [pkg::schema::Shared];
 
   homes.alice: module {

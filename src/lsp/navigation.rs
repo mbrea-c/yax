@@ -159,7 +159,6 @@ impl Navigation {
         file: &File,
         ctx: Option<&Context>,
         pending: &mut Pending,
-        buffers: &Buffers,
     ) {
         let index = Index::new(file, source.len());
         let Ok(tokens) = parser::lex(source) else {
@@ -195,12 +194,19 @@ impl Navigation {
             match &e.form {
                 Form::Module(m) => {
                     self.module(path, source, m, pending);
-                    let Some(ctx) = ctx else { continue };
-                    for (dir, span) in &m.discoveries {
-                        if let Ok(files) =
-                            modules::discover_from(path, ctx.root.as_deref(), dir, span, buffers)
-                        {
-                            pending.files.extend(files);
+                    for (prefix, span) in &m.namespace_imports {
+                        let Some(ctx) = ctx else {
+                            let key = node(path, span);
+                            pending.external.insert(key.clone());
+                            self.link(path, span, key);
+                            continue;
+                        };
+                        if let Ok(sites) = ctx.modules_in(path, prefix, span) {
+                            for (_, site) in sites {
+                                let target = site.path(ctx);
+                                pending.files.insert(target.clone());
+                                self.link(path, span, (target, site.start));
+                            }
                         }
                     }
                 }
@@ -286,14 +292,7 @@ impl Navigation {
                 .filter(|p| Some(*p) != owner)
                 .and_then(|p| project.context.provider_for(p));
             let ctx = provider.as_deref().unwrap_or(&project.context);
-            nav.index_file(
-                &file_path,
-                &source,
-                &file,
-                Some(ctx),
-                &mut pending,
-                &docs.text,
-            );
+            nav.index_file(&file_path, &source, &file, Some(ctx), &mut pending);
         }
         if !pending.contributions.is_empty() && !pending.parameters.is_empty() {
             for ((path, offset), targets) in project.family_links(&files) {
@@ -373,7 +372,7 @@ impl Documents {
             if let Some(source) = self.text.get(path)
                 && let Ok(file) = parser::parse(source)
             {
-                nav.index_file(path, source, &file, None, &mut pending, &self.text);
+                nav.index_file(path, source, &file, None, &mut pending);
             }
             for (site, params) in pending.contributions {
                 pending.external.insert(site);

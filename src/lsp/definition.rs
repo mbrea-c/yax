@@ -310,20 +310,35 @@ impl Documents {
         }
         let (file, roles) = marked(source).ok()?;
         let index = Index::new(&file, source.len());
-        if file.modules.contains_key(token.text)
-            && tokens
-                .iter()
-                .take_while(|t| t.span.start < token.span.start)
-                .filter(|t| t.kind != Kind::Comment)
-                .last()
-                .is_some_and(|t| t.text == "mod")
+        if let Some(declaration) = file.modules.get(token.text)
+            && declaration.span == token.span
         {
             let dir = if path.file_name()? == "package.yax" {
                 path.parent()?.to_owned()
             } else {
                 path.with_extension("")
             };
-            return self.file_location((dir.join(token.text).with_extension("yax"), 0..0));
+            let file = dir.join(token.text).with_extension("yax");
+            if let Some(location) = self.file_location((file, 0..0)) {
+                return Some(location);
+            }
+            if declaration.recursive {
+                let project = self.project(path).ok()?;
+                let mut prefix = project.context.mounts.get(path)?.clone();
+                prefix.push(token.text.to_owned());
+                let mut locations: Vec<_> = project
+                    .context
+                    .mounts
+                    .iter()
+                    .filter(|(_, name)| name.starts_with(&prefix))
+                    .filter_map(|(path, _)| self.file_location((path.clone(), 0..0)))
+                    .collect();
+                return if locations.len() == 1 {
+                    locations.pop()
+                } else {
+                    Some(json!(locations))
+                };
+            }
         }
         if let Some((base, key, access)) = index.member_at(offset) {
             let mut site = self.field_site(

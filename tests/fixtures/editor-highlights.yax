@@ -1,4 +1,4 @@
-mod machines;
+pub recursive mod machines;
 import type { Policy } from input::policy::contracts;
 
 struct Color { red: Int }
@@ -15,6 +15,8 @@ pub module pkg::fleet::Fleet({ config, ... }) {
     pkg::hosts::panopticon::Inventory,
     input::policy::features::Base,
   ];
+
+  import modules from pkg::machines::network;
 
   param(host: String) from config.inventory;
 

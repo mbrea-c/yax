@@ -5,5 +5,5 @@ interface ProjectArgs extends Module<Dyn> {
 pub module Configuration({ ... }: ProjectArgs) {
   import modules [pkg::schema::Homes];
 
-  discover modules from ./features/machine;
+  import modules from pkg::features::machine;
 }

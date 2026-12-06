@@ -115,10 +115,10 @@ fn discovery_and_mod_mounts_share_one_public_namespace() {
         "policy/package.yax",
         r#"pub mod explicit;
 pub mod contracts;
+pub recursive mod modules;
 import type { Port } from pkg::explicit::network;
 import type { Target } from pkg::contracts::ssh;
 {
-  package.discover: [pkg/modules],
   outputs: i => {
     target: Target::Ssh { port: 22 },
     route: import ./route.yax,
@@ -178,10 +178,16 @@ import type { Target } from pkg::contracts::ssh;
         "policy/modules/moved/deploy.yax",
         &enum_decl.replace("pkg::", ""),
     );
-    fails(
-        w.cli(&["check"]),
-        "discovered public declarations require a pkg:: prefix",
-    );
+    fails(w.cli(&["check"]), "undeclared module ssh");
+    // Without an absolute name the exported type belongs to the file's mount.
+    for path in ["package.yax", "policy/package.yax", "policy/route.yax"] {
+        w.write(
+            path,
+            &w.read(path)
+                .replace("contracts::ssh;", "modules::moved::deploy::contracts::ssh;"),
+        );
+    }
+    ok(w.cli(&["check"]));
 }
 
 #[test]

@@ -11,7 +11,7 @@ fn family_navigation_follows_selected_modules_and_unsaved_rows() {
     let w = Workspace::new();
     w.write(
         "package.yax",
-        r#"pub mod fleet; { package.discover: [./features], outputs: i => {} }"#,
+        r#"pub mod fleet; pub recursive mod features; { outputs: i => {} }"#,
     );
     let fixture = include_str!("../fixtures/row-parameters.yax");
     let (types, modules) = fixture.split_once("module Login").unwrap();
@@ -164,15 +164,18 @@ fn references_distinguish_a_native_argument_from_a_family_parameter() {
 #[test]
 fn a_discovered_contribution_can_have_two_family_definitions() {
     let w = Workspace::new();
-    w.write("package.yax", "mod roots; { outputs: inputs => {} }");
+    w.write(
+        "package.yax",
+        "mod roots; pub recursive mod parts; { outputs: inputs => {} }",
+    );
     let fleet = r#"module First {
-      discover modules from ./parts;
+      import modules from pkg::parts;
       param(name: String) from ["one"];
       family Homes requires { name } at first[name];
       options: { first: Opt::new(AttrsOfSubmodules {}) },
     }
     module Second {
-      discover modules from ./parts;
+      import modules from pkg::parts;
       param(name: String) from ["two"];
       family Homes requires { name } at second[name];
       options: { second: Opt::new(AttrsOfSubmodules {}) },
@@ -183,7 +186,7 @@ fn a_discovered_contribution_can_have_two_family_definitions() {
     w.write("parts/shared.yax", part);
     let root = Url::from_file_path(w.0.join("roots.yax")).unwrap();
     let feature = Url::from_file_path(w.0.join("parts/shared.yax")).unwrap();
-    // This file is found solely through the module's discovery directive.
+    // Resolve the contributed family against both compositions.
     let mut messages = vec![json!({"id":0,"method":"initialize"}), open(&root, fleet)];
     let mut refs = request(
         1,
@@ -193,6 +196,23 @@ fn a_discovered_contribution_can_have_two_family_definitions() {
     );
     refs["params"]["context"] = json!({"includeDeclaration":false});
     messages.push(refs);
+    let prefix = token(fleet, "pkg::parts", "parts");
+    messages.push(request(3, "definition", &root, prefix["start"].clone()));
+    messages.push(request(
+        4,
+        "completion",
+        &root,
+        pos_at(fleet, fleet.find("::parts").unwrap() + 4),
+    ));
+    let manifest = w.read("package.yax");
+    let manifest_uri = Url::from_file_path(w.0.join("package.yax")).unwrap();
+    messages.push(open(&manifest_uri, &manifest));
+    messages.push(request(
+        5,
+        "definition",
+        &manifest_uri,
+        token(&manifest, "recursive mod parts", "parts")["start"].clone(),
+    ));
     messages.push(open(&feature, part));
     messages.push(request(
         2,
@@ -205,6 +225,21 @@ fn a_discovered_contribution_can_have_two_family_definitions() {
     assert_eq!(
         response(&frames, 1)["result"],
         json!([{"uri":feature.as_str(),"range":token(part,"contribute Homes","Homes")}])
+    );
+    assert_eq!(
+        response(&frames, 3)["result"],
+        json!({"uri": feature.as_str(), "range": token(part, "module Shared", "Shared")})
+    );
+    assert!(
+        response(&frames, 4)["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["label"] == "parts" && item["kind"] == 9)
+    );
+    assert_eq!(
+        response(&frames, 5)["result"],
+        json!({"uri":feature.as_str(),"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}}})
     );
     let definitions = response(&frames, 2)["result"].as_array().unwrap();
     assert_eq!(definitions.len(), 2);

@@ -333,10 +333,11 @@ pub module pkg::shell::Configuration {
 A package can return `pkg::shell::Configuration` in `outputs`, for example
 as `nixosModules.default`. Another native package can refer to the public
 declaration as `input::policy::shell::Configuration`. Register public names
-with `pub mod` or `package.discover`. Inside a module,
-`discover modules from ./machines;` imports the public module declarations in
-that directory and its descendants. A named module contributes once per Nix
-evaluation even when several imports reach it.
+with `pub mod` or recursively with `pub recursive mod features;`. Inside a
+module, `import modules from pkg::features::machine;` imports every public
+configuration module beneath that namespace, including its subnamespaces. A
+named module contributes once per Nix evaluation even when several imports
+reach it.
 
 Use `module { ... }` for an inline module. It can capture surrounding bindings.
 Use `module({ config, ... }) { ... }` to read the destination's configuration.
@@ -599,28 +600,48 @@ import type { SshOptions } from input::policy::contracts::ssh;
 - `pkg::contracts::ssh` names a module. `pkg/assets/icon.svg` names a file relative to the owning package. `import pkg/config/defaults.nix` loads a value. Both filesystem paths rebase when compiling with `-o`.
 - Yax infers output signatures, including function arguments and results. For an explicit contract, use a checked cast such as `lib.parse: (import ./parse.nix) as Parser` with `type Parser = String -> Int;`. A trusted Nix input declaration can instead set `inputs.inventory.trusted: "./inventory-types.yax"`, where that file declares an `Outputs` interface. A version-1 interface JSON artifact is also accepted there. Trusted declarations are assertions by the author.
 
-### Discovered type exports
+### Publishing a directory of modules
 
-Add `package.discover: [./modules]` to index public type declarations under
-a package directory. A file discovered this way can declare a type alongside
-its runtime module.
+In this `package.yax`, `Machine` selects the network configuration for a NixOS module output.
 
 ```yax
-pub interface pkg::contracts::ssh::SshOptions {
-  enabled: Bool,
-  port: Int,
+pub recursive mod features;
+
+pub module Machine {
+  import modules from pkg::features::network;
+}
+
+{ outputs: _ => { nixosModules.default: Machine } }
+```
+
+Like `pub mod features;`, the recursive form loads `features.yax` when present.
+It also loads the files under `features/`, and the directory can stand on
+its own. Both forms keep the declared name in the namespace. For example,
+`features/network/ssh.yax` has the namespace `pkg::features::network::ssh`.
+The following declarations share that namespace.
+
+```yax
+pub interface Settings { enable: Bool }
+
+pub module OpenSSH {
+  options: { fleet.ssh.enable: Opt::new(Bool {}) },
+  config: { fleet.ssh.enable: true },
 }
 ```
 
-The file can use `SshOptions` by its short name. The owning package imports it
-from `pkg::contracts::ssh`, and dependents import it from
-`input::policy::contracts::ssh`. The `pkg::` prefix names an absolute export
-within the package. A file mounted by `pub mod contracts;` can declare
-`pub interface ssh::SshOptions { ... }` relative to that mount. A file reached
-only through discovery must use `pkg::` for every public declaration.
-If two declarations claim the same public name, Yax rejects the package and
-reports both source locations. Ordinary value imports or your Nix module system
-continue to load runtime modules.
+The import in `Machine` includes `pkg::features::network::ssh::OpenSSH`.
+A caller can import `Settings` separately with
+`import type { Settings } from pkg::features::network::ssh;`. A downstream
+Yax package can import the same configuration modules with
+`import modules from input::policy::features::network;`. A bare namespace
+such as `import modules from network::services;` is relative to the file's
+module namespace. Selection follows whole name segments in sorted order.
+
+Recursive lookup skips filenames beginning with `_`, hidden files
+and directories, and nested packages. Explicit declarations such as
+`pub module pkg::services::OpenSSH` keep their absolute public name when
+the file moves. Namespace imports follow the published name. Two declarations
+claiming the same public name produce an error with both source locations.
 
 ### Resolution and locking
 

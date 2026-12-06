@@ -353,7 +353,6 @@ impl<'a> Project<'a> {
         let dir = output.parent().unwrap();
 
         let imported = context.imported(file, path, self.buffers, &mut BTreeSet::new())?;
-        let buffers = self.buffers;
         let module_outputs = self.relocated.clone();
         let mut import = |p: &str, span: &Span| {
             let target = crate::modules::source_path(path, p, context.root.as_deref(), span)?;
@@ -402,7 +401,6 @@ impl<'a> Project<'a> {
             crate::check::SourceFile {
                 module_outputs: &module_outputs,
                 specialization,
-                buffers,
                 syntax: file,
                 text: source,
                 path,

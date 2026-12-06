@@ -58,7 +58,9 @@ for _, host in ipairs({"nixframe", "minikit", "gitslayer", "panopticon"}) do
   highlight(line, "::", "operator")
   highlight(line, "Inventory", "type")
 end
+highlight("recursive mod machines", "recursive", "keyword")
 highlight("mod machines", "machines", "module")
+highlight("from pkg::machines", "network", "module")
 highlight("import type", "contracts", "module")
 highlight("input::policy", "input", "module")
 highlight("input::policy", "policy", "module")

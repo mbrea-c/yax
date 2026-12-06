@@ -484,18 +484,6 @@ impl Graph {
                         Ok(path.strip_prefix(&node.root).unwrap().to_owned())
                     })
                     .transpose()?,
-                discovery_roots: node
-                    .package
-                    .as_ref()
-                    .unwrap()
-                    .package
-                    .discover
-                    .iter()
-                    .map(|path| {
-                        let path = absolute(&node.root.join(path));
-                        path.strip_prefix(&node.root).unwrap_or(&path).to_owned()
-                    })
-                    .collect(),
                 ..Default::default()
             };
             for (name, original) in &node.originals {
@@ -510,6 +498,18 @@ impl Graph {
                         context
                             .providers
                             .insert(child.clone(), std::sync::Arc::new(provider.clone()));
+                        context.namespaces.extend(
+                            provider
+                                .namespaces
+                                .iter()
+                                .filter(|n| n[0] == "pkg")
+                                .map(|n| {
+                                    ["input".into(), name.clone()]
+                                        .into_iter()
+                                        .chain(n[1..].iter().cloned())
+                                        .collect()
+                                }),
+                        );
                         for (qualified, site) in &provider.config_exports {
                             if qualified[0] == "pkg" {
                                 let key = ["input".into(), name.clone()]

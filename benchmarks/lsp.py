@@ -242,7 +242,7 @@ def family_navigation(server, directory, samples):
     feature = "pub module pkg::features::Login" + login
     fleet = (types + "module Desktop" + rest).replace("[Login]", "[pkg::features::Login]").replace(
         "entrypoint: Login", "entrypoint: pkg::features::Login")
-    (directory / "package.yax").write_text("pub mod fleet; { package.discover: [./features], outputs: i => {} }")
+    (directory / "package.yax").write_text("pub mod fleet; pub recursive mod features; { outputs: i => {} }")
     (directory / "fleet.yax").write_text(fleet)
     features = directory / "features"
     features.mkdir()

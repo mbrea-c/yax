@@ -1578,7 +1578,6 @@ pub type ReportType<'a> = dyn FnMut(&Span, &Type) + 'a;
 pub struct SourceFile<'a> {
     pub module_outputs: &'a BTreeMap<PathBuf, PathBuf>,
     pub specialization: Option<&'a config::Scope>,
-    pub buffers: &'a crate::project::Buffers,
     pub syntax: &'a File,
     pub text: &'a str,
     pub path: &'a Path,
@@ -1601,7 +1600,6 @@ pub struct Checker<'a> {
     module_types: BTreeMap<(usize, usize), Type>,
     module_roots: BTreeSet<config::Node>,
     specialization: Option<&'a config::Scope>,
-    buffers: &'a crate::project::Buffers,
     module_outputs: &'a BTreeMap<PathBuf, PathBuf>,
     module_sources: BTreeSet<PathBuf>,
     method_sources: BTreeSet<PathBuf>,
@@ -1637,7 +1635,6 @@ impl<'a> Checker<'a> {
         let SourceFile {
             module_outputs,
             specialization,
-            buffers,
             syntax: file,
             text: source,
             path,
@@ -1682,7 +1679,6 @@ impl<'a> Checker<'a> {
             facts: BTreeMap::new(),
             module_roots: BTreeSet::new(),
             specialization,
-            buffers,
             module_sources: BTreeSet::new(),
             method_sources: BTreeSet::new(),
             file,

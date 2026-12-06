@@ -60,15 +60,166 @@ fn distributed_options_follow_the_destination_and_discovery_membership() {
     );
     w.write("features/machine/editor.yax", &editor);
     w.write(
-        "features/machine/extra.yax",
-        "pub module pkg::machine::Extra { missing: true }",
+        "features/outside.yax",
+        "pub module pkg::features::machine::Extra { missing: true }",
     );
     fails(w.cli(&["check"]), "no option declaration for missing");
+    w.write("features/outside.yax", "module Private { missing: true }");
+    ok(w.cli(&["check"]));
+}
+
+#[test]
+fn namespace_imports_select_public_modules_by_name_in_exported_dependencies() {
+    let w = Workspace::new();
     w.write(
-        "features/machine/extra.yax",
-        "module Private { missing: true }",
+        "dep/package.yax",
+        "pub recursive mod features; { outputs: _ => {} }",
+    );
+    w.write("dep/features.yax", "pub recursive mod net;");
+    w.write(
+        "dep/features/net/ssh.yax",
+        r#"
+        pub type Port = Int;
+        pub module Ssh { labels: ["ssh"] }
+        module Internal { labels: ["private"] }
+        pub module pkg::elsewhere::Moved { labels: ["elsewhere"] }
+    "#,
+    );
+    w.write(
+        "dep/features/net/dns/client.yax",
+        r#"pub module Dns { labels: ["dns"] }"#,
+    );
+    w.write(
+        "dep/features/networks.yax",
+        r#"pub module Wrong { labels: ["networks"] }"#,
+    );
+    w.write(
+        "dep/features/other.yax",
+        r#"pub module pkg::features::net::Also { labels: ["also"] }"#,
+    );
+    for path in ["_helper.yax", ".hidden/leaf.yax", "other-package/leaf.yax"] {
+        w.write(
+            &format!("dep/features/net/{path}"),
+            r#"pub module pkg::features::net::Hidden { labels: ["hidden"] }"#,
+        );
+    }
+    w.write(
+        "dep/features/net/other-package/package.yax",
+        "{ outputs: _ => {} }",
+    );
+    let main = r#"import type { Port } from input::dep::features::net::ssh;
+        pub module Root {
+          import modules from input::dep::features::net;
+          options: { labels: Opt::new(Strings {}) },
+        }
+        { inputs.dep.path: "./dep", outputs: _ => { root: Root, port: 22 as Port } }"#;
+    w.write("package.yax", main);
+    ok(w.cli(&["export", ".", "-o", "release"]));
+    assert_eq!(w.eval("let out = (import ./release/flake.nix).outputs { self = {}; }; in [ out.port (map (m: (m {}).config.labels) (out.root {}).imports) ]"),
+        json!([22, [["also"], ["dns"], ["ssh"]]]));
+    w.write(
+        "package.yax",
+        &main.replace(
+            "from input::dep::features::net;",
+            "from input::dep::features::typo;",
+        ),
+    );
+    fails(
+        w.cli(&["check"]),
+        "unknown module namespace input::dep::features::typo",
+    );
+}
+
+#[test]
+fn directory_declarations_and_relative_namespace_imports() {
+    let w = Workspace::new();
+    w.write(
+        "package.yax",
+        "pub recursive mod features; { outputs: _ => { root: pkg::features::fleet::Root } }",
+    );
+    let fleet = r#"pub module Root {
+      import modules from group::nested;
+      options: { name: Opt::new(Lines {}) },
+    }"#;
+    w.write("features/fleet.yax", fleet);
+    w.write(
+        "features/fleet/group/nested/host.yax",
+        r#"pub module Host { name: "a" }"#,
     );
     ok(w.cli(&["check"]));
+    w.write(
+        "features/fleet/group/nested/host.yax",
+        "pub module Host { name: 42 }",
+    );
+    fails(w.cli(&["check"]), "expects String");
+    w.write(
+        "features/fleet.yax",
+        &fleet.replace(
+            "import modules from group::nested",
+            "discover modules from ./group",
+        ),
+    );
+    fails(w.cli(&["check"]), "use `import modules from`");
+    w.write(
+        "package.yax",
+        "{ package.discover: [./features], outputs: _ => {} }",
+    );
+    fails(w.cli(&["check"]), "package.discover has been replaced");
+}
+
+#[test]
+fn recursive_mod_supports_file_only_directory_only_and_both() {
+    let w = Workspace::new();
+    let manifest = r#"pub recursive mod single;
+        pub recursive mod features;
+        pub recursive mod empty;
+        pub mod recursive;
+        recursive mod internal;
+        import type { Port } from pkg::internal::contracts::ssh;
+        pub module Root {
+            import modules from pkg::single;
+            import modules from pkg::features;
+            import modules from pkg::empty;
+            options: { labels: Opt::new(Strings {}) },
+        }
+        { outputs: _ => { root: Root, recursive: (recursive => recursive)(true), port: 22 as Port } }"#;
+    w.write("package.yax", manifest);
+    w.write("recursive.yax", "{}");
+    w.write("internal/contracts/ssh.yax", "pub type Port = Int;");
+    w.write("single.yax", r#"pub module One { labels: ["file only"] }"#);
+    w.write(
+        "features.yax",
+        r#"pub mod child; pub module Two { labels: ["both"] }"#,
+    );
+    w.write(
+        "features/child.yax",
+        r#"pub module Three { labels: ["child"] }"#,
+    );
+    w.write(
+        "empty/_helper.yax",
+        r#"pub module Hidden { labels: ["helper"] }"#,
+    );
+    ok(w.cli(&["export", ".", "-o", "release"]));
+    assert_eq!(w.eval("let out = (import ./release/flake.nix).outputs {self = {};}; in [out.recursive (map (m: (m {}).config.labels) (out.root {}).imports)]"),
+        json!([true, [["file only"], ["both"], ["child"]]]));
+    w.write(
+        "package.yax",
+        &manifest.replace("pub recursive mod empty;", "pub recursive mod missing;"),
+    );
+    fails(
+        w.cli(&["check"]),
+        "recursive module missing requires missing.yax or a missing/ directory",
+    );
+    w.write(
+        "package.yax",
+        &manifest.replace("pub recursive mod empty;", "pub mod empty;"),
+    );
+    fails(w.cli(&["check"]), "empty.yax");
+    w.write(
+        "package.yax",
+        &manifest.replace("pub mod recursive;", "pub mod features;"),
+    );
+    fails(w.cli(&["check"]), "duplicate module features");
 }
 
 #[test]
@@ -274,12 +425,12 @@ fn formatter_separates_module_items_and_keeps_comments_with_their_item() {
     let w = Workspace::new();
     let source = r#"module Root { import modules [First]; # imported
 # Generated modules
-discover modules from ./features; contribute Homes { home.stateVersion: "24.05" }, options: { one: 1, two: 2 }, config: { nested: module { x: 1, y: 2 } }, } Root"#;
+import modules from pkg::features; contribute Homes { home.stateVersion: "24.05" }, options: { one: 1, two: 2 }, config: { nested: module { x: 1, y: 2 } }, } Root"#;
     let expected = r#"module Root {
   import modules [First]; # imported
 
   # Generated modules
-  discover modules from ./features;
+  import modules from pkg::features;
 
   contribute Homes { home.stateVersion: "24.05" }
 

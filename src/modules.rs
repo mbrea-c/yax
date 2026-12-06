@@ -118,12 +118,13 @@ pub struct Context {
     pub extensions: BTreeMap<String, BTreeMap<String, (Type, PathBuf)>>,
     pub input_roots: BTreeMap<String, PathBuf>,
     pub package_roots: BTreeMap<String, PathBuf>,
-    pub discovery_roots: Vec<PathBuf>,
+    pub(crate) mounts: BTreeMap<PathBuf, Vec<String>>,
     pub option_types: Option<PathBuf>,
     pub files: BTreeSet<PathBuf>,
     pub exports: BTreeMap<Vec<String>, ExportSite>,
     pub config_exports: BTreeMap<Vec<String>, ModuleSite>,
     pub public_modules: BTreeSet<String>,
+    pub(crate) namespaces: BTreeSet<Vec<String>>,
 }
 
 #[derive(Clone)]
@@ -143,70 +144,53 @@ pub struct ExportSite {
     pub span: Span,
 }
 
-pub(crate) fn discover_from(
-    path: &Path,
-    root: Option<&Path>,
-    dir: &str,
-    span: &Span,
-    buffers: &Buffers,
-) -> Result<BTreeSet<PathBuf>> {
-    let root = root.unwrap_or_else(|| path.parent().unwrap());
-    let dir = source_path(path, dir, Some(root), span)?;
-    discovery_files(root, &[dir], buffers).map_err(|e| Error::at(span.clone(), e.message))
-}
-
-pub(crate) fn discovery_files(
-    root: &Path,
-    dirs: &[PathBuf],
-    buffers: &Buffers,
-) -> Result<BTreeSet<PathBuf>> {
-    let describe = |p: &Path, e: std::io::Error| Error::at(0..0, format!("{}: {e}", p.display()));
-    let mut files = BTreeSet::new();
-    let mut pending = Vec::new();
-    for dir in dirs {
-        let target = absolute(&root.join(dir));
-        if !target.starts_with(root) || !target.is_dir() {
-            return Err(Error::at(
-                0..0,
-                format!(
-                    "discovery root {} must be a directory inside the package",
-                    dir.display()
-                ),
-            ));
-        }
-        if package_root(&target.join("_")).is_some_and(|owner| owner != root) {
-            return Err(Error::at(
-                0..0,
-                format!(
-                    "discovery root {} belongs to another package",
-                    dir.display()
-                ),
-            ));
-        }
-        pending.push(target);
+fn directory_files(root: &Path, target: &Path, buffers: &Buffers) -> Result<BTreeSet<PathBuf>> {
+    if !target.is_dir() || !target.starts_with(root) {
+        return Err(Error::at(
+            0..0,
+            format!(
+                "{} must be a directory inside the package",
+                target.display()
+            ),
+        ));
     }
-    let mut visited = BTreeSet::new();
+    if package_root(&target.join("_")).is_some_and(|owner| owner != root) {
+        return Err(Error::at(
+            0..0,
+            format!("{} belongs to another package", target.display()),
+        ));
+    }
+    let included = |path: &Path| {
+        path.extension().is_some_and(|ext| ext == "yax")
+            && path.file_name().is_some_and(|n| {
+                !n.as_encoded_bytes().starts_with(b"_")
+                    && !n.as_encoded_bytes().starts_with(b".")
+                    && n != "package.yax"
+            })
+    };
+    let io = |p: &Path, e: std::io::Error| Error::at(0..0, format!("{}: {e}", p.display()));
+    let mut files = BTreeSet::new();
+    let mut pending = vec![target.to_owned()];
     while let Some(dir) = pending.pop() {
-        if !visited.insert(dir.clone()) || (dir != root && dir.join("package.yax").is_file()) {
+        if dir != root
+            && (dir.join("package.yax").is_file() || buffers.contains_key(&dir.join("package.yax")))
+        {
             continue;
         }
-        for entry in std::fs::read_dir(&dir).map_err(|e| describe(&dir, e))? {
-            let entry = entry.map_err(|e| describe(&dir, e))?;
+        for entry in std::fs::read_dir(&dir).map_err(|e| io(&dir, e))? {
+            let entry = entry.map_err(|e| io(&dir, e))?;
             let path = entry.path();
-            let kind = entry.file_type().map_err(|e| describe(&path, e))?;
-            if kind.is_dir() && !entry.file_name().to_string_lossy().starts_with('.') {
+            let kind = entry.file_type().map_err(|e| io(&path, e))?;
+            if kind.is_dir() && !entry.file_name().as_encoded_bytes().starts_with(b".") {
                 pending.push(path);
-            } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "yax") {
+            } else if kind.is_file() && included(&path) {
                 files.insert(path);
             }
         }
         files.extend(
             buffers
                 .keys()
-                .filter(|path| {
-                    path.parent() == Some(dir.as_path())
-                        && path.extension().is_some_and(|ext| ext == "yax")
-                })
+                .filter(|p| p.parent() == Some(&dir) && included(p))
                 .cloned(),
         );
     }
@@ -300,21 +284,20 @@ impl Context {
         let Some(root) = &self.root else {
             return Ok(());
         };
-        let mounts = self
-            .module_files(buffers)?
-            .into_iter()
-            .map(|(name, path, public)| (path, (name, public)))
-            .collect::<BTreeMap<_, _>>();
+        let mut namespaces = BTreeSet::new();
+        let mounts = self.module_files(buffers, &mut namespaces)?;
         self.public_modules = mounts
             .values()
-            .filter_map(|(name, public)| public.then_some(name.clone()))
+            .filter(|(_, public)| *public)
+            .map(|(name, _)| name.join("::"))
             .collect();
-        let discovered = discovery_files(root, &self.discovery_roots, buffers)?;
-        self.files = mounts
-            .keys()
-            .cloned()
-            .chain(discovered.iter().cloned())
+        self.mounts = mounts
+            .iter()
+            .map(|(p, (name, _))| (p.clone(), name.clone()))
             .collect();
+        self.files = mounts.keys().cloned().collect();
+        self.namespaces.retain(|name| name[0] == "input");
+        self.namespaces.extend(namespaces);
         self.exports.clear();
         self.config_exports.retain(|name, _| name[0] == "input");
         self.extensions.clear();
@@ -328,34 +311,23 @@ impl Context {
         };
         for path in &self.files {
             let file = parse_module(buffers, path, &(0..0))?;
-            let mount = mounts.get(path);
+            let (mount, public) = &mounts[path];
+            if !public {
+                continue;
+            }
+            let qualified = |name: &[String]| {
+                std::iter::once("pkg".to_owned())
+                    .chain(name.iter().cloned())
+                    .collect::<Vec<_>>()
+            };
+            for depth in 0..=mount.len() {
+                self.namespaces.insert(qualified(&mount[..depth]));
+            }
             for entry in file.public_paths.values() {
                 let segments = if entry.segments.len() > 1 && entry.segments[0] == "pkg" {
-                    if !discovered.contains(path) && !mount.is_some_and(|(_, public)| *public) {
-                        continue;
-                    }
                     entry.segments[1..].to_vec()
-                } else if let Some((name, public)) = mount {
-                    if !public {
-                        continue;
-                    }
-                    name.split("::")
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                        .chain(entry.segments.iter().cloned())
-                        .collect()
                 } else {
-                    let site = ExportSite {
-                        path: path.clone(),
-                        span: entry.span.clone(),
-                    };
-                    return Err(Error::at(
-                        0..0,
-                        format!(
-                            "{}: discovered public declarations require a pkg:: prefix",
-                            location(&site)
-                        ),
-                    ));
+                    mount.iter().chain(&entry.segments).cloned().collect()
                 };
                 let site = ExportSite {
                     path: path.clone(),
@@ -372,10 +344,11 @@ impl Context {
                         ),
                     ));
                 }
+                for depth in 1..segments.len() {
+                    self.namespaces.insert(qualified(&segments[..depth]));
+                }
                 if let Some(decl) = file.config_modules.get(segments.last().unwrap()) {
-                    let qualified = std::iter::once("pkg".to_owned())
-                        .chain(segments.iter().cloned())
-                        .collect();
+                    let qualified = qualified(&segments);
                     self.config_exports.insert(
                         qualified,
                         ModuleSite {
@@ -483,15 +456,33 @@ impl Context {
         if let Some(site) = self.exports.get(&qualified) {
             return Ok((site.path.clone(), true));
         }
+        if self.public_modules.contains(&module.join("::"))
+            && let Some((target, _)) = self
+                .mounts
+                .iter()
+                .find(|(_, name)| name.as_slice() == module)
+        {
+            return Ok((target.clone(), false));
+        }
+        let mounted = self.mounts.contains_key(&child(root, module));
         let mut target = root.join("package.yax");
         for (i, part) in module.iter().enumerate() {
-            let parent = parse_module(buffers, &target, span)?;
-            let public = parent
-                .modules
-                .get(part)
-                .ok_or_else(|| fail(format!("undeclared module {part}")))?;
-            if !public && i != 0 && path != target && !path.starts_with(target.with_extension("")) {
-                return Err(fail(format!("private module {part}")));
+            // A recursive declaration can introduce a namespace without a file.
+            let declaration = if target.is_file() || buffers.contains_key(&target) {
+                parse_module(buffers, &target, span)?.modules.remove(part)
+            } else {
+                None
+            };
+            if let Some(declaration) = declaration {
+                if !declaration.public
+                    && i != 0
+                    && path != target
+                    && !path.starts_with(target.with_extension(""))
+                {
+                    return Err(fail(format!("private module {part}")));
+                }
+            } else if !mounted {
+                return Err(fail(format!("undeclared module {part}")));
             }
             target = child(root, &module[..=i]);
         }
@@ -580,28 +571,146 @@ impl Context {
         Ok(imported)
     }
 
-    pub fn module_files(&self, buffers: &Buffers) -> Result<Vec<(String, PathBuf, bool)>> {
-        let Some(root) = &self.root else {
-            return Ok(vec![]);
-        };
-        let mut todo = vec![(Vec::<String>::new(), true)];
-        let mut files = Vec::new();
-        let mut seen = BTreeSet::new();
-        while let Some((names, public)) = todo.pop() {
-            let path = child(root, &names);
-            if !absolute(&path).starts_with(root) || !seen.insert(absolute(&path)) {
+    pub(crate) fn qualify_namespace(&self, from: &Path, prefix: &[String]) -> Option<Vec<String>> {
+        if prefix
+            .first()
+            .is_some_and(|n| matches!(n.as_str(), "pkg" | "input"))
+        {
+            Some(prefix.to_vec())
+        } else {
+            Some(
+                std::iter::once("pkg".to_owned())
+                    .chain(self.mounts.get(from)?.iter().chain(prefix).cloned())
+                    .collect(),
+            )
+        }
+    }
+
+    /// Select strict descendants by whole name segments, in canonical name order.
+    pub(crate) fn modules_in(
+        &self,
+        from: &Path,
+        prefix: &[String],
+        span: &Span,
+    ) -> Result<Vec<(&Vec<String>, &ModuleSite)>> {
+        let path = self.qualify_namespace(from, prefix).ok_or_else(|| Error::at(span.clone(),
+            "a relative module namespace requires a mounted file; use pkg:: for a package namespace"))?;
+        if !self.namespaces.contains(&path) {
+            return Err(Error::at(
+                span.clone(),
+                format!("unknown module namespace {}", path.join("::")),
+            ));
+        }
+        let matches = self
+            .config_exports
+            .range(path.clone()..)
+            .take_while(|(name, _)| name.starts_with(&path))
+            .filter(|(name, _)| name.len() > path.len())
+            .collect();
+        Ok(matches)
+    }
+
+    fn module_files(
+        &self,
+        buffers: &Buffers,
+        namespaces: &mut BTreeSet<Vec<String>>,
+    ) -> Result<BTreeMap<PathBuf, (Vec<String>, bool)>> {
+        let root = self.root.as_deref().unwrap();
+        let mut todo = vec![(root.join("package.yax"), Vec::<String>::new(), true)];
+        let mut files = BTreeMap::new();
+        let mut owners = BTreeMap::new();
+        while let Some((path, names, public)) = todo.pop() {
+            let path = absolute(&path);
+            if !path.starts_with(root) {
                 return Err(Error::at(
                     0..0,
-                    format!("overlapping or external module {}", path.display()),
+                    format!("external module {}", path.display()),
+                ));
+            }
+            if let Some((prior, visible)) = files.get(&path) {
+                if prior == &names && *visible == public {
+                    continue;
+                }
+                return Err(Error::at(
+                    0..0,
+                    format!("conflicting module mounts for {}", path.display()),
+                ));
+            }
+            if let Some(other) = owners.insert(names.clone(), path.clone()) {
+                return Err(Error::at(
+                    0..0,
+                    format!(
+                        "duplicate module {} at {} and {}",
+                        names.join("::"),
+                        other.display(),
+                        path.display()
+                    ),
                 ));
             }
             let file = parse_module(buffers, &path, &(0..0))?;
-            for (name, visible) in &file.modules {
-                let mut n = names.clone();
-                n.push(name.clone());
-                todo.push((n, public && *visible));
+            let child_dir = if names.is_empty() {
+                root.to_owned()
+            } else {
+                path.with_extension("")
+            };
+            for (name, declaration) in &file.modules {
+                let mut mount = names.clone();
+                mount.push(name.clone());
+                let visible = public && declaration.public;
+                let dir = child_dir.join(name);
+                let source = dir.with_extension("yax");
+                let has_source = source.is_file() || buffers.contains_key(&source);
+                if has_source || !declaration.recursive {
+                    todo.push((source, mount.clone(), visible));
+                }
+                if !declaration.recursive {
+                    continue;
+                }
+                if !dir.is_dir() {
+                    if has_source {
+                        continue;
+                    }
+                    return Err(Error::at(
+                        declaration.span.clone(),
+                        format!(
+                            "{}: recursive module {name} requires {name}.yax or a {name}/ directory",
+                            path.display()
+                        ),
+                    ));
+                }
+                if visible {
+                    namespaces.insert(
+                        std::iter::once("pkg".to_owned())
+                            .chain(mount.iter().cloned())
+                            .collect(),
+                    );
+                }
+                let dir = absolute(&dir);
+                let entries = directory_files(root, &dir, buffers).map_err(|e| {
+                    Error::at(
+                        declaration.span.clone(),
+                        format!("{}: {}", path.display(), e.message),
+                    )
+                })?;
+                for entry in entries {
+                    let relative = entry.strip_prefix(&dir).unwrap().with_extension("");
+                    let mut child = mount.clone();
+                    for part in relative.iter() {
+                        let raw = part
+                            .to_str()
+                            .filter(|s| crate::parser::is_identifier(s))
+                            .ok_or_else(|| {
+                                Error::at(
+                                    declaration.span.clone(),
+                                    format!("{} contains an invalid module name", entry.display()),
+                                )
+                            })?;
+                        child.push(raw.to_owned());
+                    }
+                    todo.push((entry, child, visible));
+                }
             }
-            files.push((names.join("::"), path, public));
+            files.insert(path, (names, public));
         }
         Ok(files)
     }

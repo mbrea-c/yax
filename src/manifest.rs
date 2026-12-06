@@ -23,8 +23,6 @@ pub struct Manifest {
 pub struct Info {
     pub name: Option<String>,
     pub version: Option<String>,
-    #[serde(default)]
-    pub discover: Vec<String>,
     #[serde(rename = "optionTypes")]
     pub option_types: Option<String>,
 }
@@ -62,7 +60,7 @@ pub fn read(path: &Path, buffers: &Buffers) -> Result<Manifest> {
     // Discard Nix string context on serialization and retain local paths as paths
     // in the checkout, rather than copying path-valued descriptors into the store.
     let expr = format!(
-        "let m = {value}; paths = x: if builtins.isPath x then toString x else if builtins.isAttrs x then builtins.mapAttrs (_: paths) x else if builtins.isList x then map paths x else x; in paths {{ package=m.package or {{}}; inputs=m.inputs or {{}}; export=m.export or {{}}; }}"
+        "let m = {value}; paths = x: if builtins.isPath x then toString x else if builtins.isAttrs x then builtins.mapAttrs (_: paths) x else if builtins.isList x then map paths x else x; in if (m.package or {{}}) ? discover then throw \"package.discover has been replaced by pub recursive mod NAME;\" else paths {{ package=m.package or {{}}; inputs=m.inputs or {{}}; export=m.export or {{}}; }}"
     );
     let mut child = Command::new("nix-instantiate")
         .current_dir(path.parent().unwrap())
