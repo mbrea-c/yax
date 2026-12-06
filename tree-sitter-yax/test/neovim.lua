@@ -54,7 +54,8 @@ local function highlight(line, word, expected)
 end
 for _, host in ipairs({"nixframe", "minikit", "gitslayer", "panopticon"}) do
   local line = "pkg::hosts::" .. host
-  for _, ns in ipairs({"pkg", "hosts", host}) do highlight(line, ns, "module") end
+  highlight(line, "pkg", "keyword")
+  for _, ns in ipairs({"hosts", host}) do highlight(line, ns, "module") end
   highlight(line, "::", "operator")
   highlight(line, "Inventory", "type")
 end
@@ -65,8 +66,12 @@ highlight("import type", "contracts", "module")
 highlight("input::policy", "input", "module")
 highlight("input::policy", "policy", "module")
 highlight("input::policy::features", "Base", "type")
-highlight("pub module", "pkg", "module")
-highlight("pub module", "Fleet", "type.definition")
+highlight("pub module pkg::fleet", "pkg", "keyword")
+highlight("pub module pkg::fleet", "Fleet", "type.definition")
+highlight("pub module tools", "pkg", "module")
+highlight("from pkg::types", "pkg", "keyword")
+highlight("from pkg::machines", "pkg", "keyword")
+highlight('pkg: "field"', "pkg", "property")
 highlight("import modules", "import", "keyword.import")
 highlight("import modules", "modules", "keyword")
 highlight("param(host", "host", "variable.parameter")

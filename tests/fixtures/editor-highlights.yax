@@ -1,5 +1,8 @@
 pub recursive mod machines;
 import type { Policy } from input::policy::contracts;
+import type { Settings } from pkg::types;
+
+pub module tools::pkg::Editor {}
 
 struct Color { red: Int }
 
@@ -27,6 +30,7 @@ pub module pkg::fleet::Fleet({ config, ... }) {
   contribute Homes params(host) {
     label: host,
     self: "field",
+    pkg: "field",
   }
 }
 

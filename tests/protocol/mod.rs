@@ -91,7 +91,7 @@ fn module_imports_families_and_receivers_have_consistent_semantic_roles() {
         );
         for name in ["nixframe", "minikit", "gitslayer", "panopticon"] {
             let import = [
-                ("pkg", "namespace"),
+                ("pkg", "keyword"),
                 ("::", "operator"),
                 ("hosts", "namespace"),
                 ("::", "operator"),
@@ -105,7 +105,22 @@ fn module_imports_families_and_receivers_have_consistent_semantic_roles() {
                 "{name}: {tokens:?}"
             );
         }
+        for (child, role) in [
+            ("types", "keyword"),
+            ("fleet", "keyword"),
+            ("machines", "keyword"),
+            ("Editor", "namespace"),
+        ] {
+            assert!(
+                tokens.windows(3).any(|w| w[0].0 == "pkg"
+                    && w[0].1 == role
+                    && w[1].0 == "::"
+                    && w[2].0 == child),
+                "pkg before {child} should be {role}: {tokens:?}"
+            );
+        }
         for (token, role) in [
+            ("pkg", "property"),
             ("import", "keyword"),
             ("modules", "keyword"),
             ("input", "namespace"),

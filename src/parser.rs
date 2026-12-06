@@ -335,6 +335,16 @@ pub enum NameRole {
     Keyword,
 }
 
+impl NameRole {
+    fn namespace_head(name: &str) -> Self {
+        if name == "pkg" {
+            Self::Keyword
+        } else {
+            Self::Namespace
+        }
+    }
+}
+
 pub fn parse(source: &str) -> Result<File> {
     parse_tokens(lex(source)?, &mut |_, _| {})
 }
@@ -452,7 +462,7 @@ pub fn parse_tokens(tokens: Vec<Token<'_>>, mark: &mut dyn FnMut(usize, NameRole
                 if !matches!(p.cur().text, "pkg" | "input") {
                     return Err(p.error("type imports require a pkg:: or input:: module path"));
                 }
-                let mut path = vec![p.name(NameRole::Namespace)?];
+                let mut path = vec![p.name(NameRole::namespace_head(p.cur().text))?];
                 while p.take("::") {
                     path.push(p.name(NameRole::Namespace)?);
                 }
@@ -504,7 +514,12 @@ pub fn parse_tokens(tokens: Vec<Token<'_>>, mark: &mut dyn FnMut(usize, NameRole
                 let start = key.span.start;
                 let mut segments = Vec::new();
                 while p.take("::") {
-                    (p.mark)(key.span.start, NameRole::Namespace);
+                    let role = if segments.is_empty() {
+                        NameRole::namespace_head(&key.name)
+                    } else {
+                        NameRole::Namespace
+                    };
+                    (p.mark)(key.span.start, role);
                     segments.push(key.name);
                     key = p.named_key(NameRole::Type)?;
                 }
@@ -1251,7 +1266,7 @@ impl<'a> Parser<'a, '_> {
                 if self.cur().text == "from" {
                     self.expect_marked("from", NameRole::Keyword)?;
                     let start = self.cur().span.start;
-                    let mut path = vec![self.name(NameRole::Namespace)?];
+                    let mut path = vec![self.name(NameRole::namespace_head(self.cur().text))?];
                     while self.take("::") {
                         path.push(self.name(NameRole::Namespace)?);
                     }
@@ -1922,7 +1937,7 @@ impl<'a> Parser<'a, '_> {
         } else if matches!(self.cur().text, "pkg" | "input")
             && self.tokens.get(self.i + 1).is_some_and(|t| t.text == "::")
         {
-            let mut path = vec![self.name(NameRole::Namespace)?];
+            let mut path = vec![self.name(NameRole::namespace_head(self.cur().text))?];
             while self.take("::") {
                 let role = if self.tokens.get(self.i + 1).is_some_and(|t| t.text == "::") {
                     NameRole::Namespace
