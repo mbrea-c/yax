@@ -43,6 +43,43 @@ local folds = assert(vim.treesitter.query.get("yax", "folds"))
 assert(folds:iter_captures(parser:parse()[1]:root(), buf)())
 assert(parse({ "{ port = 22; }" }):has_error())
 assert(not parse({ "{ port: 22 }" }):has_error())
+-- Check actual editor queries on the same source used by the semantic-token test.
+lines = vim.fn.readfile(arg[3])
+local root = parse(lines)
+assert(not root:has_error(), root:sexpr())
+local function highlight(line, word, expected)
+  local row
+  for i, s in ipairs(lines) do if s:find(line, 1, true) then row = i; break end end
+  capture(assert(row, line), word, expected)
+end
+for _, host in ipairs({"nixframe", "minikit", "gitslayer", "panopticon"}) do
+  local line = "pkg::hosts::" .. host
+  for _, ns in ipairs({"pkg", "hosts", host}) do highlight(line, ns, "module") end
+  highlight(line, "::", "operator")
+  highlight(line, "Inventory", "type")
+end
+highlight("mod machines", "machines", "module")
+highlight("import type", "contracts", "module")
+highlight("input::policy", "input", "module")
+highlight("input::policy", "policy", "module")
+highlight("input::policy::features", "Base", "type")
+highlight("pub module", "pkg", "module")
+highlight("pub module", "Fleet", "type.definition")
+highlight("import modules", "import", "keyword.import")
+highlight("import modules", "modules", "keyword")
+highlight("param(host", "host", "variable.parameter")
+highlight("family Homes", "Homes", "type.definition")
+highlight("family Homes", "Systems", "type")
+highlight("family Homes", "host", "variable.parameter")
+highlight("contribute Homes", "Homes", "type")
+highlight("contribute Homes", "host", "variable.parameter")
+highlight("channel(self)", "self", "variable.builtin")
+local row = assert(vim.fn.index(lines, "  channel(self): Int = self.red") + 1)
+local col = assert(lines[row]:find("self.red", 1, true)) - 1
+assert(vim.iter(vim.treesitter.get_captures_at_pos(buf, row - 1, col))
+  :any(function(c) return c.capture == "variable.builtin" end))
+highlight('self: "field"', "self", "property")
+
 -- Inspect the language at the code itself, including either side of a hole.
 local function language_at(source, needle, expected)
   local p = vim.treesitter.get_string_parser(source, "yax")

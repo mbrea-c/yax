@@ -580,10 +580,6 @@ impl Project<'_> {
             include_str!("schema.nix"),
             quote(&args.to_string())
         );
-        let key = format!("{}:{}:{query}", ctx.instance, ctx.nix_lock);
-        if let Some(v) = self.schema_cache.borrow().get(&key) {
-            return Ok(v.clone());
-        }
         let inputs = scope_inputs("inputs", ctx);
         let expr = format!(
             "let optionRoot = ({}); allInputs = ({}) (builtins.fromJSON {}) (builtins.fromJSON {}); rootInputs = {inputs}; in {query}",
@@ -592,9 +588,17 @@ impl Project<'_> {
             quote(&ctx.nix_lock.to_string()),
             quote(&serde_json::to_string(ctx.nix_local_sources.as_ref()).unwrap())
         );
-        use std::io::Write;
+        if let Some(v) = self.schema_cache.borrow_mut().get(&expr) {
+            return Ok(v);
+        }
+        if self.cancelled.as_ref().is_some_and(|f| f()) {
+            return Err("check superseded".into());
+        }
+        if let Some(report) = &self.schema_reporter {
+            report(&schema.origin);
+        }
         use std::process::Stdio;
-        let mut child = std::process::Command::new("nix")
+        let child = std::process::Command::new("nix")
             .args([
                 "--extra-experimental-features",
                 "nix-command flakes",
@@ -613,18 +617,76 @@ impl Project<'_> {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| e.to_string())?;
-        let sent = child.stdin.take().unwrap().write_all(expr.as_bytes());
-        let out = child.wait_with_output().map_err(|e| e.to_string())?;
-        if out.status.success() {
-            sent.map_err(|e| e.to_string())?;
-        }
+        let out = schema_output(child, expr.as_bytes(), self.cancelled.as_deref())
+            .map_err(|e| e.to_string())?;
         if !out.status.success() {
             return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
         }
         let value: Value = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
-        self.schema_cache.borrow_mut().insert(key, value.clone());
+        self.schema_cache
+            .borrow_mut()
+            .current
+            .insert(expr, value.clone());
         Ok(value)
     }
+}
+
+// Drain both pipes during evaluation. Edits may supersede a query while Nix
+// is still reading its expression or producing a schema larger than a pipe.
+fn schema_output(
+    mut child: std::process::Child,
+    input: &[u8],
+    cancelled: Option<&dyn Fn() -> bool>,
+) -> std::io::Result<std::process::Output> {
+    use std::io::{self, Read, Write};
+    let mut stdin = child.stdin.take().unwrap();
+    let Some(cancelled) = cancelled else {
+        let sent = stdin.write_all(input);
+        drop(stdin);
+        let output = child.wait_with_output()?;
+        if output.status.success() {
+            sent?;
+        }
+        return Ok(output);
+    };
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    std::thread::scope(|s| {
+        let writer = s.spawn(move || stdin.write_all(input));
+        let reader = s.spawn(move || {
+            let mut bytes = Vec::new();
+            stderr.read_to_end(&mut bytes)?;
+            Ok::<_, io::Error>(bytes)
+        });
+        let result = s.spawn(move || {
+            let mut bytes = Vec::new();
+            stdout.read_to_end(&mut bytes)?;
+            Ok::<_, io::Error>(bytes)
+        });
+        let status = loop {
+            if cancelled() {
+                let _ = child.kill();
+                child.wait()?;
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "check superseded",
+                ));
+            }
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let sent = writer.join().unwrap();
+        if status.success() {
+            sent?;
+        }
+        Ok(std::process::Output {
+            status,
+            stdout: result.join().unwrap()?,
+            stderr: reader.join().unwrap()?,
+        })
+    })
 }
 
 // Nixpkgs path options also admit absolute strings. Nix checks the path

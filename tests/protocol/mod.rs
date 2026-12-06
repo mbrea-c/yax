@@ -1,4 +1,7 @@
+mod client;
 mod editing;
+mod navigation;
+mod responsiveness;
 
 use crate::support::{Workspace, ok};
 use serde_json::{Value, json};
@@ -69,6 +72,81 @@ fn highlights(source: &str, reply: &Value, legend: &Value) -> Vec<(String, Strin
 }
 
 #[test]
+fn module_imports_families_and_receivers_have_consistent_semantic_roles() {
+    let w = Workspace::new();
+    let uri = Url::from_file_path(w.0.join("fleet.yax")).unwrap();
+    let source = include_str!("../fixtures/editor-highlights.yax");
+    for augment in [false, true] {
+        let mut messages = vec![
+            json!({"id":0,"method":"initialize","params":{"capabilities":{"textDocument":{"semanticTokens":{"augmentsSyntaxTokens":augment}}}}}),
+            open(&uri, source),
+            json!({"id":1,"method":"textDocument/semanticTokens/full","params":{"textDocument":{"uri":uri.as_str()}}}),
+        ];
+        messages.extend(shutdown());
+        let frames = session(&w, messages);
+        let tokens = highlights(
+            source,
+            response(&frames, 1),
+            &response(&frames, 0)["result"]["capabilities"]["semanticTokensProvider"]["legend"]["tokenTypes"],
+        );
+        for name in ["nixframe", "minikit", "gitslayer", "panopticon"] {
+            let import = [
+                ("pkg", "namespace"),
+                ("::", "operator"),
+                ("hosts", "namespace"),
+                ("::", "operator"),
+                (name, "namespace"),
+                ("::", "operator"),
+                ("Inventory", "type"),
+            ]
+            .map(|(a, b)| (a.into(), b.into()));
+            assert!(
+                tokens.windows(import.len()).any(|w| w == import),
+                "{name}: {tokens:?}"
+            );
+        }
+        for (token, role) in [
+            ("import", "keyword"),
+            ("modules", "keyword"),
+            ("input", "namespace"),
+            ("policy", "namespace"),
+            ("contracts", "namespace"),
+            ("machines", "namespace"),
+            ("features", "namespace"),
+            ("Base", "type"),
+            ("contribute", "keyword"),
+            ("requires", "keyword"),
+            ("at", "keyword"),
+            ("within", "keyword"),
+            ("param", "keyword"),
+            ("Homes", "type"),
+            ("channel", "method"),
+            ("self", "property"),
+        ] {
+            assert!(
+                tokens.contains(&(token.into(), role.into())),
+                "{token}: {tokens:?}"
+            );
+        }
+        assert!(
+            tokens
+                .iter()
+                .filter(|(s, _)| s == "host")
+                .all(|(_, ty)| ty == "parameter")
+        );
+        assert_eq!(
+            tokens
+                .iter()
+                .filter(
+                    |(s, ty)| s == "self" && ty == if augment { "selfKeyword" } else { "keyword" }
+                )
+                .count(),
+            2
+        );
+    }
+}
+
+#[test]
 fn computed_key_and_float_have_editor_types_and_tokens() {
     let w = Workspace::new();
     let uri = Url::from_file_path(w.0.join("key.yax")).unwrap();
@@ -115,7 +193,7 @@ fn invalid_record_assignment_points_at_the_equals_sign() {
         open(&uri, "{ port = 22; }"),
     ];
     requests.extend(shutdown());
-    let frames = session(&w, requests);
+    let frames = client::checked_session(&w, &["lsp"], requests, &uri);
     let diagnostic = frames
         .iter()
         .find(|f| f["method"] == "textDocument/publishDiagnostics")
@@ -213,7 +291,7 @@ fn grouped_parameters_accept_arbitrary_line_breaks_in_the_editor() {
         json!({"id":1,"method":"textDocument/formatting","params":{"textDocument":{"uri":uri.as_str()},"options":{"tabSize":2,"insertSpaces":true}}}),
     ];
     requests.extend(shutdown());
-    let frames = session_with(&w, &["lsp", args[0], args[1]], requests);
+    let frames = client::checked_session(&w, &["lsp", args[0], args[1]], requests, &uri);
     let diagnostics = frames
         .iter()
         .find(|frame| frame["method"] == "textDocument/publishDiagnostics")
@@ -239,7 +317,7 @@ fn native_input_hover_and_diagnostics_follow_unsaved_provider_signatures() {
         open(&dependency, &provider.replace("Int", "String")),
     ];
     requests.extend(shutdown());
-    let frames = session(&w, requests);
+    let frames = client::checked_session(&w, &["lsp"], requests, &root);
     let hover = response(&frames, 1)["result"]["contents"]["value"]
         .as_str()
         .unwrap();
@@ -316,8 +394,24 @@ evalModulesWith(import ./eval.nix, { modules: [Editor] })"#;
     requests.extend(shutdown());
     let frames = session(&w, requests);
     assert_eq!(
-        response(&frames, 1)["result"]["contents"]["value"],
-        "String\nNix option pattern: [a-z]+"
+        response(&frames, 1)["result"]["contents"],
+        json!({"kind":"plaintext","value":"String\nNix option pattern: [a-z]+"})
+    );
+    let mut messages = vec![
+        json!({"id":0,"method":"initialize","params":{"capabilities":{"textDocument":{"hover":{"contentFormat":["markdown","plaintext"]}}}}}),
+        open(&uri, source),
+        editing::request(
+            1,
+            "hover",
+            &uri,
+            editing::pos_at(source, source.find("hostname").unwrap()),
+        ),
+    ];
+    messages.extend(shutdown());
+    let frames = session(&w, messages);
+    assert_eq!(
+        response(&frames, 1)["result"]["contents"],
+        json!({"kind":"markdown","value":"```yax\nString\n```\n\nNix option pattern\n\n```text\n[a-z]+\n```"})
     );
 }
 
@@ -438,7 +532,7 @@ fn diagnostics_use_unsaved_imports_versions_and_utf16_ranges() {
         json!({"method":"textDocument/didClose","params":{"textDocument":doc}}),
     ];
     requests.extend(shutdown());
-    let frames = session(&w, requests);
+    let frames = client::checked_session(&w, &["lsp"], requests, &entry);
     let updates: Vec<_> = frames
         .iter()
         .filter(|m| m["params"]["uri"] == entry.as_str())
@@ -483,7 +577,7 @@ fn interface_selectors_share_parsing_hover_and_semantic_tokens() {
         req.push(json!({"id":id,"method":"textDocument/hover","params":{"textDocument":doc,"position":{"line":2,"character":col}}}));
     }
     req.extend(shutdown());
-    let frames = session(&w, req);
+    let frames = client::checked_session(&w, &["lsp"], req, &uri);
     assert!(
         frames
             .iter()
@@ -497,11 +591,11 @@ fn interface_selectors_share_parsing_hover_and_semantic_tokens() {
     for (word, kind) in [
         ("interface", "keyword"),
         ("extends", "keyword"),
-        ("self", "parameter"),
+        ("self", "keyword"),
         ("::", "operator"),
         (":", "operator"),
         ("B", "type"),
-        ("f", "function"),
+        ("f", "method"),
     ] {
         assert!(
             tokens.contains(&(word.to_owned(), kind.to_owned())),
@@ -680,7 +774,7 @@ fn generic_method_hover_and_tokens_follow_callback_types() {
     for (word, role) in [
         ("T", "type"),
         ("U", "type"),
-        ("map", "function"),
+        ("map", "method"),
         ("box", "parameter"),
     ] {
         assert!(tokens.contains(&(word.into(), role.into())));
@@ -713,7 +807,7 @@ fn nominal_method_hover_and_qualified_semantic_tokens() {
         ("impl", "keyword"),
         ("for", "keyword"),
         ("Host", "type"),
-        ("f", "function"),
+        ("f", "method"),
     ] {
         assert!(tokens.contains(&(word.into(), kind.into())));
     }

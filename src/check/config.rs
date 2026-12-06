@@ -3,7 +3,7 @@ use super::*;
 mod families;
 mod rows;
 pub(crate) mod selection;
-use crate::modules::{discovery_files, source, source_path};
+use crate::modules::{discover_from, source, source_path};
 use crate::parser::parse;
 use selection::Selection;
 
@@ -499,15 +499,13 @@ impl Checker<'_> {
             facts.imports.push((target, expr.span.clone()));
         }
         for (dir, span) in &m.discoveries {
-            let root = self
-                .context
-                .root
-                .as_deref()
-                .unwrap_or_else(|| self.path.parent().unwrap());
-            let dir = source_path(self.path, dir, Some(root), span)?;
-            for path in discovery_files(root, &[dir], self.buffers)
-                .map_err(|e| Error::at(span.clone(), e.message))?
-            {
+            for path in discover_from(
+                self.path,
+                self.context.root.as_deref(),
+                dir,
+                span,
+                self.buffers,
+            )? {
                 let text = source(self.buffers, &path)?;
                 let file = parse(&text).map_err(|e| {
                     Error::at(span.clone(), format!("{}: {}", path.display(), e.message))

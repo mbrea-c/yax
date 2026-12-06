@@ -14,6 +14,9 @@ pub const LEGEND: &[&str] = &[
     "comment",
     "operator",
     "enumMember",
+    "namespace",
+    "method",
+    "selfKeyword",
 ];
 
 type Roles = BTreeMap<usize, NameRole>;
@@ -47,7 +50,9 @@ fn resolve<'a>(expr: &'a Expr, env: &BTreeMap<&'a str, NameRole>, roles: &mut Ro
         Form::ModuleRef(_) | Form::Native(..) => {}
         Form::Var(name) => {
             if let Some((_, role)) = roles.range_mut(expr.span.clone()).next() {
-                *role = if callee {
+                *role = if env.get(name.as_str()) == Some(&NameRole::Receiver) {
+                    NameRole::Receiver
+                } else if callee {
                     NameRole::Function
                 } else {
                     env.get(name.as_str())
@@ -104,7 +109,7 @@ fn resolve<'a>(expr: &'a Expr, env: &BTreeMap<&'a str, NameRole>, roles: &mut Ro
                 && env.get(name.as_str()) == Some(&NameRole::Type)
             {
                 roles.insert(base.span.start, NameRole::Type);
-                roles.insert(key.span.start, NameRole::Function);
+                roles.insert(key.span.start, NameRole::Method);
             }
             resolve(arg, env, roles, false);
         }
@@ -185,7 +190,7 @@ fn resolve<'a>(expr: &'a Expr, env: &BTreeMap<&'a str, NameRole>, roles: &mut Ro
 fn resolve_method<'a>(method: &'a Method, env: &BTreeMap<&'a str, NameRole>, roles: &mut Roles) {
     if let Some(body) = &method.body {
         let mut local = env.clone();
-        local.insert("self", NameRole::Parameter);
+        local.insert("self", NameRole::Receiver);
         for param in &method.params {
             local.insert(&param.key.name, NameRole::Parameter);
         }
@@ -196,6 +201,9 @@ fn resolve_method<'a>(method: &'a Method, env: &BTreeMap<&'a str, NameRole>, rol
 fn category(t: &Token, role: Option<&NameRole>, prev: &str) -> Option<&'static str> {
     if let Some(role) = role {
         return Some(match role {
+            NameRole::Receiver => "selfKeyword",
+            NameRole::Method => "method",
+            NameRole::Namespace => "namespace",
             NameRole::Parameter => "parameter",
             NameRole::Property => "property",
             NameRole::Variable => "variable",
@@ -258,7 +266,7 @@ fn category(t: &Token, role: Option<&NameRole>, prev: &str) -> Option<&'static s
     })
 }
 
-pub fn full(source: &str, augments_syntax: bool) -> Vec<usize> {
+pub fn full(source: &str, augments_syntax: bool, self_keyword: bool) -> Vec<usize> {
     let tokens: Vec<_> = parser::scan(source)
         .map(|item| {
             item.unwrap_or_else(|err| {
@@ -313,6 +321,11 @@ pub fn full(source: &str, augments_syntax: bool) -> Vec<usize> {
                 .keys()
                 .map(|name| (name.as_str(), NameRole::Type)),
         );
+        env.extend(
+            file.config_modules
+                .keys()
+                .map(|name| (name.as_str(), NameRole::Type)),
+        );
         for block in &file.implementations {
             for method in &block.methods {
                 resolve_method(method, &env, &mut roles);
@@ -339,6 +352,13 @@ pub fn full(source: &str, augments_syntax: bool) -> Vec<usize> {
                 !(augments_syntax
                     && *name == "string"
                     && matches!(t.kind, Kind::String | Kind::StringContent))
+            })
+            .map(|name| {
+                if name == "selfKeyword" && !self_keyword {
+                    "keyword"
+                } else {
+                    name
+                }
             })
             .and_then(|name| LEGEND.iter().position(|&s| s == name));
         // Report each line separately in UTF-16, including multiline literals.

@@ -1,0 +1,31 @@
+mod machines;
+import type { Policy } from input::policy::contracts;
+
+struct Color { red: Int }
+
+impl Color {
+  channel(self): Int = self.red
+}
+
+pub module pkg::fleet::Fleet({ config, ... }) {
+  import modules [
+    pkg::hosts::nixframe::Inventory,
+    pkg::hosts::minikit::Inventory,
+    pkg::hosts::gitslayer::Inventory,
+    pkg::hosts::panopticon::Inventory,
+    input::policy::features::Base,
+  ];
+
+  param(host: String) from config.inventory;
+
+  family Systems requires { host } at systems[host];
+
+  family Homes within Systems requires { host } at homes[host];
+
+  contribute Homes params(host) {
+    label: host,
+    self: "field",
+  }
+}
+
+Fleet

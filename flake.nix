@@ -55,6 +55,17 @@
           grammarPlugin = pkgs.neovimUtils.grammarToPlugin packages.tree-sitter-yax;
         in {
           inherit (packages) yax tree-sitter-yax;
+          lsp-performance = let
+            source = lib.fileset.toSource {
+              root = ./.;
+              fileset = lib.fileset.unions [ ./benchmarks/lsp.py ./tests/fixtures/row-parameters.yax ];
+            };
+          in pkgs.runCommand "check-yax-lsp-performance" { nativeBuildInputs = [ pkgs.nix ]; } ''
+            export HOME="$TMPDIR" XDG_CACHE_HOME="$TMPDIR/cache" NIX_REMOTE="local?root=$TMPDIR/test-store"
+            nix-store --init
+            ${pkgs.python3}/bin/python3 ${source}/benchmarks/lsp.py ${packages.yax}/bin/yax
+            touch "$out"
+          '';
           fleet-module = pkgs.runCommand "check-yax-fleet-module" {
             nativeBuildInputs = [ packages.yax pkgs.nix pkgs.git ];
           } ''
@@ -157,7 +168,7 @@
           neovim-yax = pkgs.runCommand "check-neovim-yax" { } ''
             export HOME="$TMPDIR"
             ${pkgs.neovim-unwrapped}/bin/nvim --headless -u NONE \
-              -l ${./tree-sitter-yax/test/neovim.lua} ${grammarPlugin} ${./examples}
+              -l ${./tree-sitter-yax/test/neovim.lua} ${grammarPlugin} ${./examples} ${./tests/fixtures/editor-highlights.yax}
             touch "$out"
           '';
         });
@@ -165,7 +176,7 @@
       devShells = forSystems (system:
         let pkgs = nixpkgs.legacyPackages.${system}; in {
           default = pkgs.mkShell {
-            packages = with pkgs; [ cargo rustc rustfmt clippy nix nodejs tree-sitter ];
+            packages = with pkgs; [ cargo rustc rustfmt clippy nix python3 nodejs tree-sitter ];
           };
         });
     };

@@ -1,7 +1,10 @@
 mod actions;
+mod analysis;
 mod completion;
 mod definition;
 mod index;
+mod navigation;
+mod progress;
 
 use crate::format::format;
 use crate::project::{Buffers, Project, absolute, position};
@@ -40,6 +43,9 @@ fn send(out: &mut impl Write, msg: Value) -> io::Result<()> {
     write!(out, "Content-Length: {}\r\n\r\n", body.len())?;
     out.write_all(&body)?;
     out.flush()
+}
+fn output(msg: Value) -> io::Result<()> {
+    send(&mut io::stdout().lock(), msg)
 }
 fn pos(source: &str, byte: usize) -> Value {
     let (line, character) = position(source, byte);
@@ -83,52 +89,107 @@ fn marked(source: &str) -> crate::syntax::Result<Marked> {
 #[derive(Default)]
 struct Documents {
     versioned_edits: bool,
+    markdown_hover: bool,
+    locals: BTreeMap<
+        PathBuf,
+        (
+            navigation::Navigation,
+            std::collections::BTreeSet<crate::check::config::Node>,
+        ),
+    >,
+    navigation: BTreeMap<PathBuf, navigation::Navigation>,
+    progress: Option<std::sync::Arc<progress::Progress>>,
+    request_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    background_revision: Option<(std::sync::Arc<std::sync::atomic::AtomicU64>, u64)>,
+    checked: BTreeMap<PathBuf, analysis::Checked>,
+    contexts: std::cell::RefCell<BTreeMap<PathBuf, crate::modules::Context>>,
+    schema_cache: crate::project::SchemaCache,
     root: Option<PathBuf>,
     text: Buffers,
     versions: BTreeMap<PathBuf, (String, i64)>,
 }
 impl Documents {
-    fn publish(&self, out: &mut impl Write) -> io::Result<()> {
-        for (path, (uri, version)) in &self.versions {
-            let mut items = Vec::new();
-            if let Err(d) = Project::in_workspace(&self.text, path, self.root.as_deref())
-                .and_then(|mut project| project.load(path, &path.with_extension("nix")))
-            {
-                let (range, message) = if d.path == *path {
-                    (range(&d.source, &d.error.span), d.error.message)
-                } else {
-                    (range("", &(0..0)), d.render())
-                };
-                items.push(json!({"range":range,"severity":1,"source":"yax","message":message}));
-            }
-            send(
-                out,
-                json!({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics",
-                "params":{"uri":uri,"version":version,"diagnostics":items}}),
-            )?;
-        }
-        Ok(())
-    }
-    fn hover(&self, path: &Path, p: &Value) -> Option<Value> {
+    fn hover(&mut self, path: &Path, p: &Value) -> Option<Value> {
         let source = self.text.get(path)?;
         let offset = byte_offset(source, p)?;
-        let (span, description) =
-            Project::hover_at(&self.text, path, offset, self.root.as_deref())?;
+        if let Some((span, signature)) =
+            self.navigation(path, offset, false).signature(path, offset)
+        {
+            return Some(self.hover_result(
+                self.text.get(path)?,
+                &span,
+                &signature,
+                &Default::default(),
+            ));
+        }
+        self.ensure_checked(path);
+        let check = &self.checked.get(path)?.result;
+        let (&(start, end), description) = check
+            .types
+            .range(..=(offset, usize::MAX))
+            .rev()
+            .filter(|((_, end), _)| *end > offset)
+            .min_by_key(|((start, end), _)| end - start)?;
         Some(
-            json!({"contents":{"kind":"plaintext","value":description},"range":range(source,&span)}),
+            self.hover_result(
+                self.text.get(path)?,
+                &(start..end),
+                description,
+                check
+                    .patterns
+                    .get(&(start, end))
+                    .unwrap_or(&Default::default()),
+            ),
         )
     }
+
+    fn hover_result(
+        &self,
+        source: &str,
+        span: &Span,
+        signature: &str,
+        patterns: &std::collections::BTreeSet<String>,
+    ) -> Value {
+        let (kind, mut value) = if self.markdown_hover {
+            ("markdown", fenced("yax", signature))
+        } else {
+            ("plaintext", signature.to_owned())
+        };
+        for pattern in patterns {
+            if self.markdown_hover {
+                value.push_str(&format!(
+                    "\n\nNix option pattern\n\n{}",
+                    fenced("text", pattern)
+                ));
+            } else {
+                value.push_str(&format!("\nNix option pattern: {pattern}"));
+            }
+        }
+        json!({"contents":{"kind":kind,"value":value},"range":range(source,span)})
+    }
+}
+
+fn fenced(language: &str, source: &str) -> String {
+    let longest = source.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(3.max(longest + 1));
+    format!("{fence}{language}\n{source}\n{fence}")
 }
 
 pub fn run(width: usize) -> io::Result<()> {
     let mut input = io::stdin().lock();
-    let mut out = io::stdout().lock();
+    let mut worker = None::<analysis::Worker>;
     let mut docs = Documents::default();
     let mut initialized = false;
     let mut augments_syntax = false;
+    let mut register_watches = false;
+    let mut self_keyword = false;
+    let mut semantic_tokens = BTreeMap::<PathBuf, Value>::new();
     let mut shutdown = false;
     while let Some(msg) = read_message(&mut input)? {
         let Some(method) = msg["method"].as_str() else {
+            if let Some(w) = &worker {
+                w.acknowledge(&msg)?;
+            }
             continue;
         };
         let p = &msg["params"];
@@ -141,6 +202,9 @@ pub fn run(width: usize) -> io::Result<()> {
         let id = &msg["id"];
         let result = match method {
             "exit" => {
+                if let Some(w) = worker.take() {
+                    w.join(!shutdown)?;
+                }
                 return if shutdown {
                     Ok(())
                 } else {
@@ -155,17 +219,43 @@ pub fn run(width: usize) -> io::Result<()> {
                     .and_then(|uri| Url::parse(uri).ok())
                     .and_then(|url| url.to_file_path().ok())
                     .map(|p| absolute(&p));
+                docs.markdown_hover = p
+                    .pointer("/capabilities/textDocument/hover/contentFormat")
+                    .and_then(Value::as_array)
+                    .and_then(|values| {
+                        values
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .find(|kind| matches!(*kind, "markdown" | "plaintext"))
+                    })
+                    == Some("markdown");
+                register_watches = p
+                    .pointer("/capabilities/workspace/didChangeWatchedFiles/dynamicRegistration")
+                    .and_then(Value::as_bool)
+                    == Some(true);
                 docs.versioned_edits = p
                     .pointer("/capabilities/workspace/workspaceEdit/documentChanges")
                     .and_then(Value::as_bool)
                     == Some(true);
+                worker = Some(analysis::Worker::start(
+                    docs.root.clone(),
+                    docs.markdown_hover,
+                    docs.versioned_edits,
+                    p.pointer("/capabilities/window/workDoneProgress")
+                        .and_then(Value::as_bool)
+                        == Some(true),
+                ));
                 augments_syntax = p
                     .pointer("/capabilities/textDocument/semanticTokens/augmentsSyntaxTokens")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                self_keyword = augments_syntax
+                    || p.pointer("/capabilities/textDocument/semanticTokens/tokenTypes")
+                        .and_then(Value::as_array)
+                        .is_some_and(|types| types.iter().any(|t| t == "selfKeyword"));
                 Ok(
-                    json!({"capabilities":{"textDocumentSync":{"openClose":true,"change":1},
-                    "hoverProvider":true,"definitionProvider":true,
+                    json!({"capabilities":{"textDocumentSync":{"openClose":true,"change":1,"save":true},
+                    "hoverProvider":true,"definitionProvider":true,"referencesProvider":true,"documentHighlightProvider":true,
                     "completionProvider":{"triggerCharacters":[".",":"]},
                     "codeActionProvider":{"codeActionKinds":["quickfix","refactor.rewrite"]},"documentFormattingProvider":true,"positionEncoding":"utf-16",
                     "semanticTokensProvider":{"legend":{"tokenTypes":crate::semantic::LEGEND,"tokenModifiers":[]},"full":true}},
@@ -174,9 +264,20 @@ pub fn run(width: usize) -> io::Result<()> {
             }
             _ if !initialized => Err((-32002, "server not initialized")),
             _ if shutdown => Err((-32600, "server has shut down")),
+            "initialized" => {
+                if std::mem::take(&mut register_watches) {
+                    let watchers = ["**/*.yax", "**/*.nix", "**/yax.lock", "**/flake.lock"]
+                        .map(|glob| json!({"globPattern":glob}));
+                    output(
+                        json!({"jsonrpc":"2.0","id":"yax-watch-files","method":"client/registerCapability","params":{"registrations":[{"id":"yax-files","method":"workspace/didChangeWatchedFiles","registerOptions":{"watchers":watchers}}]}}),
+                    )?;
+                }
+                continue;
+            }
             "shutdown" => {
                 shutdown = true;
-                Ok(Value::Null)
+                worker.as_ref().unwrap().shutdown(id)?;
+                continue;
             }
             "textDocument/didOpen" | "textDocument/didChange" => {
                 if let (Some(path), Some(version)) = (path, doc["version"].as_i64()) {
@@ -192,29 +293,45 @@ pub fn run(width: usize) -> io::Result<()> {
                         None
                     };
                     if let Some(text) = text {
+                        worker
+                            .as_ref()
+                            .unwrap()
+                            .change(Some(path.clone()), Some((uri.into(), version, text.into())))?;
+                        semantic_tokens.remove(&path);
                         docs.text.insert(path.clone(), text.into());
                         docs.versions.insert(path, (uri.into(), version));
-                        docs.publish(&mut out)?;
                     }
                 }
                 continue;
             }
             "textDocument/didClose" => {
                 if let Some(path) = path {
+                    worker.as_ref().unwrap().change(Some(path.clone()), None)?;
+                    semantic_tokens.remove(&path);
                     docs.text.remove(&path);
                     docs.versions.remove(&path);
-                    send(
-                        &mut out,
+                    output(
                         json!({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":uri,"diagnostics":[]}}),
                     )?;
-                    docs.publish(&mut out)?;
                 }
                 continue;
             }
+            "textDocument/didSave" | "workspace/didChangeWatchedFiles" => {
+                worker.as_ref().unwrap().change(None, None)?;
+                continue;
+            }
             "textDocument/semanticTokens/full" => {
-                match path.as_ref().and_then(|p| docs.text.get(p)) {
-                    Some(source) => {
-                        Ok(json!({"data":crate::semantic::full(source, augments_syntax)}))
+                match path.filter(|p| docs.text.contains_key(p)) {
+                    Some(path) => {
+                        let cached = semantic_tokens.entry(path.clone()).or_insert_with(|| {
+                            let tokens = crate::semantic::full(
+                                &docs.text[&path],
+                                augments_syntax,
+                                self_keyword,
+                            );
+                            json!({"data":tokens})
+                        });
+                        Ok(cached.clone())
                     }
                     None => Err((-32602, "expected an open file URI")),
                 }
@@ -231,20 +348,21 @@ pub fn run(width: usize) -> io::Result<()> {
                 }
                 None => Err((-32602, "expected an open file URI")),
             },
-            "textDocument/definition" => Ok(path
-                .and_then(|path| docs.definition(&path, &p["position"]))
-                .unwrap_or(Value::Null)),
-            "textDocument/completion" => Ok(json!(
-                path.and_then(|path| docs.complete(&path, &p["position"]))
-                    .unwrap_or_default()
-            )),
-            "textDocument/codeAction" => Ok(json!(
-                path.map(|path| docs.actions(&path, uri, p))
-                    .unwrap_or_default()
-            )),
-            "textDocument/hover" => Ok(path
-                .and_then(|path| docs.hover(&path, &p["position"]))
-                .unwrap_or(Value::Null)),
+            "$/cancelRequest" => {
+                worker.as_ref().unwrap().cancel(&p["id"]);
+                continue;
+            }
+            "textDocument/references"
+            | "textDocument/documentHighlight"
+            | "textDocument/definition"
+            | "textDocument/hover"
+            | "textDocument/codeAction"
+            | "textDocument/completion" => {
+                if !id.is_null() {
+                    worker.as_ref().unwrap().query(id, method, path, p)?;
+                }
+                continue;
+            }
             _ => Err((-32601, "method not found")),
         };
         if msg.get("id").is_some() {
@@ -254,8 +372,11 @@ pub fn run(width: usize) -> io::Result<()> {
                     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
                 }
             };
-            send(&mut out, response)?;
+            output(response)?;
         }
+    }
+    if let Some(w) = worker {
+        w.join(!shutdown)?;
     }
     Ok(())
 }

@@ -1,13 +1,13 @@
 use super::*;
 
-fn pos_at(text: &str, byte: usize) -> Value {
+pub(super) fn pos_at(text: &str, byte: usize) -> Value {
     let (before, tail) = text[..byte]
         .rsplit_once('\n')
         .unwrap_or(("", &text[..byte]));
     json!({"line": if byte == tail.len() { 0 } else { 1 + before.matches('\n').count() }, "character":tail.encode_utf16().count()})
 }
 
-fn request(id: i64, method: &str, uri: &Url, position: Value) -> Value {
+pub(super) fn request(id: i64, method: &str, uri: &Url, position: Value) -> Value {
     json!({"id":id,"method":format!("textDocument/{method}"),"params":{"textDocument":{"uri":uri.as_str()},"position":position}})
 }
 
@@ -185,6 +185,41 @@ fn actions_apply_safe_range_and_kind_filtered_edits() {
             "refactor.rewrite",
             Some("{ outer.inner: 1 }"),
         ),
+        (
+            "{ a.b: 1, |a.c: 2 }",
+            "refactor",
+            Some("{ a: { b: 1, c: 2 } }"),
+        ),
+        (
+            "{ |a.b: 1, x: 2, a.d.e: 3 }",
+            "refactor",
+            Some("{ a: { b: 1, d.e: 3 }, x: 2 }"),
+        ),
+        (
+            "{ |a.b.c: 1, a.x: 2, a.b.d: 3 }",
+            "refactor",
+            Some("{ a.b: { c: 1, d: 3 }, a.x: 2 }"),
+        ),
+        (
+            "{ \"😀\": 0, |\"a b\".first: 1, /* keep */ \"a b\".second: 2 }",
+            "refactor",
+            Some("{ \"😀\": 0, \"a b\": { first: 1, /* keep */ second: 2 } }"),
+        ),
+        (
+            "{ |a.b: 1, /* belongs to x */ x: 2, a.c: 3 }",
+            "refactor",
+            None,
+        ),
+        (
+            "{ |a /* belongs to path */ .b: 1, a.c: 2 }",
+            "refactor",
+            None,
+        ),
+        (
+            "{\n  a.b: 1,\n  # comment for c\n  |a.c: 2,\n}",
+            "refactor",
+            Some("{\n  a: {\n    b: 1,\n    # comment for c\n    c: 2\n  },\n}"),
+        ),
         ("host => { |host /* keep */: host }", "refactor", None),
         ("{ |port = 22 }", "refactor", None),
         ("{ |port = 22 }", "quickfix", None),
@@ -219,9 +254,15 @@ fn actions_apply_safe_range_and_kind_filtered_edits() {
         let text = marked.replace('|', "");
         let mut line: Vec<_> = text.encode_utf16().collect();
         let range = &edit["range"];
+        let utf16_offset = |pos: &Value| {
+            text.split_inclusive('\n')
+                .take(pos["line"].as_u64().unwrap() as usize)
+                .map(|line| line.encode_utf16().count())
+                .sum::<usize>()
+                + pos["character"].as_u64().unwrap() as usize
+        };
         line.splice(
-            range["start"]["character"].as_u64().unwrap() as usize
-                ..range["end"]["character"].as_u64().unwrap() as usize,
+            utf16_offset(&range["start"])..utf16_offset(&range["end"]),
             edit["newText"].as_str().unwrap().encode_utf16(),
         );
         let revised = String::from_utf16(&line).unwrap();

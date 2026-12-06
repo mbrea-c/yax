@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 type Site = (PathBuf, Span);
 
 impl Documents {
-    fn file_location(&self, (path, site): Site) -> Option<Value> {
+    pub(super) fn file_location(&self, (path, site): Site) -> Option<Value> {
         let uri = self
             .versions
             .get(&path)
@@ -44,7 +44,7 @@ impl Documents {
         if !visited.insert(path.to_owned()) {
             return None;
         }
-        let project = Project::in_workspace(&self.text, path, self.root.as_deref()).ok()?;
+        let project = self.project(path).ok()?;
         let target = if import.path[0] == "input" {
             let input = &import.path[1];
             let parts = &import.path[2..];
@@ -56,9 +56,7 @@ impl Documents {
                 .get(&parts.join("::"))?
                 .get(name)?;
             let root = project.context.input_roots.get(input)?;
-            let provider =
-                Project::in_workspace(&self.text, &root.join("package.yax"), self.root.as_deref())
-                    .ok()?;
+            let provider = self.project(&root.join("package.yax")).ok()?;
             let mut qualified = parts.to_vec();
             qualified.push(name.to_owned());
             provider.context.exports.get(&qualified)?.path.clone()
@@ -134,9 +132,7 @@ impl Documents {
             }
             _ => return None,
         };
-        let ctx = Project::in_workspace(&self.text, path, self.root.as_deref())
-            .ok()?
-            .context;
+        let ctx = self.project(path).ok()?.context;
         let target = ctx.input_roots.get(name)?.join("package.yax");
         if rest.is_empty() {
             return Some((target, 0..0));
@@ -345,8 +341,7 @@ impl Documents {
                 site = self.type_member(path, &file, name, &key.name);
             }
             if site.is_none() {
-                let mut project =
-                    Project::in_workspace(&self.text, path, self.root.as_deref()).ok()?;
+                let mut project = self.project(path).ok()?;
                 let ty = project.expression_type(path, &base.span)?;
                 site =
                     self.declared_member(&project.context, &ty, &key.name, access.is_some(), None);
@@ -356,9 +351,7 @@ impl Documents {
         for e in &index.nodes {
             match &e.form {
                 Form::ModuleRef(qualified) if e.span.contains(&offset) => {
-                    let ctx = Project::in_workspace(&self.text, path, self.root.as_deref())
-                        .ok()?
-                        .context;
+                    let ctx = self.project(path).ok()?.context;
                     let path = ctx.config_exports.get(qualified)?.path(&ctx);
                     let syntax = parser::parse(&modules::source(&self.text, &path).ok()?).ok()?;
                     let span = syntax.type_names.get(qualified.last()?)?.clone();
@@ -379,8 +372,7 @@ impl Documents {
                     }
                 }
                 Form::Qualified(_, contract, key, base) if key.span.contains(&offset) => {
-                    let mut project =
-                        Project::in_workspace(&self.text, path, self.root.as_deref()).ok()?;
+                    let mut project = self.project(path).ok()?;
                     let ty = project.expression_type(path, &base.span)?;
                     let (decl_path, _) =
                         self.type_site(path, &file, &contract.name, &mut BTreeSet::new())?;

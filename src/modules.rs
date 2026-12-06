@@ -143,6 +143,18 @@ pub struct ExportSite {
     pub span: Span,
 }
 
+pub(crate) fn discover_from(
+    path: &Path,
+    root: Option<&Path>,
+    dir: &str,
+    span: &Span,
+    buffers: &Buffers,
+) -> Result<BTreeSet<PathBuf>> {
+    let root = root.unwrap_or_else(|| path.parent().unwrap());
+    let dir = source_path(path, dir, Some(root), span)?;
+    discovery_files(root, &[dir], buffers).map_err(|e| Error::at(span.clone(), e.message))
+}
+
 pub(crate) fn discovery_files(
     root: &Path,
     dirs: &[PathBuf],
@@ -205,6 +217,19 @@ pub fn package_root(path: &Path) -> Option<&Path> {
     path.parent()?
         .ancestors()
         .find(|p| p.join("package.yax").is_file())
+}
+
+pub(crate) fn value_imports(source: &str) -> impl Iterator<Item = crate::parser::Token<'_>> {
+    use crate::parser::{Kind, scan};
+    let mut after_import = false;
+    scan(source)
+        .filter_map(Result::ok)
+        .filter(|t| t.kind != Kind::Comment)
+        .filter_map(move |token| {
+            let is_path = after_import && token.kind == Kind::Path && token.text.ends_with(".yax");
+            after_import = token.text == "import";
+            is_path.then_some(token)
+        })
 }
 
 pub fn source_path(file: &Path, name: &str, root: Option<&Path>, span: &Span) -> Result<PathBuf> {
@@ -369,18 +394,7 @@ impl Context {
         let mut pending: Vec<_> = reachable.iter().cloned().collect();
         while let Some(path) = pending.pop() {
             let source = source(buffers, &path)?;
-            let tokens = crate::parser::scan(&source)
-                .filter_map(|r| r.ok())
-                .filter(|t| t.kind != crate::parser::Kind::Comment)
-                .collect::<Vec<_>>();
-            for pair in tokens.windows(2) {
-                let [import, next] = pair else { continue };
-                if import.text != "import"
-                    || next.kind != crate::parser::Kind::Path
-                    || !next.text.ends_with(".yax")
-                {
-                    continue;
-                }
+            for next in value_imports(&source) {
                 let Ok(target) = source_path(&path, next.text, Some(root), &next.span) else {
                     continue;
                 };

@@ -41,12 +41,18 @@ struct Variant {
     lifted: BTreeSet<Node>,
 }
 
+// A contribution is resolved in a composition. The same source may participate
+// in several independent compositions with distinct declarations.
+type Destinations = BTreeMap<String, (bool, Node)>;
+type ReportFamily<'a> = dyn FnMut(&Node, &crate::syntax::AttributeKey, &Node) + 'a;
+
 impl Project<'_> {
     fn resolve_row_selectors(
         &self,
         family: &mut FamilyInstance,
         env: &BTreeMap<String, Selection>,
-        destinations: &BTreeMap<String, bool>,
+        destinations: &Destinations,
+        report: &mut ReportFamily,
     ) -> Result<(), Diagnostic> {
         if family.decl.row_selectors.is_empty() {
             return Ok(());
@@ -110,7 +116,13 @@ impl Project<'_> {
                             if !seen.insert((n.clone(), active, neutral)) {
                                 continue;
                             }
-                            let f = &self.facts[&n];
+                            let f = self.facts.get(&n).ok_or_else(|| {
+                                self.diagnostic(
+                                    &family.origin,
+                                    &s.span,
+                                    "missing entrypoint module signature".into(),
+                                )
+                            })?;
                             if neutral
                                 && (!f.writes.is_empty()
                                     || !f.options.is_empty()
@@ -143,13 +155,15 @@ impl Project<'_> {
                                     .map(|n| (n, active, neutral)),
                             );
                             for (name, body) in &f.contributions {
-                                if !destinations.contains_key(&name.name) {
+                                let Some((guarded, declaration)) = destinations.get(&name.name)
+                                else {
                                     return Err(self.diagnostic(
                                         &n,
                                         &name.span,
                                         format!("unknown family {}", name.name),
                                     ));
-                                }
+                                };
+                                report(&n, name, declaration);
                                 if !active
                                     && name.name == family.name
                                     && let Some(capture) = f.contribution_captures[body]
@@ -158,7 +172,7 @@ impl Project<'_> {
                                 {
                                     return Err(self.diagnostic(&n,&name.span,format!("contribution to {} captures {capture} from a different module context",name.name)));
                                 }
-                                if name.name != family.name && destinations[&name.name] {
+                                if name.name != family.name && *guarded {
                                     match decisions.get(&name.name) {
                                         Some(false) => continue,
                                         None => {
@@ -218,7 +232,8 @@ impl Project<'_> {
         family: &mut FamilyInstance,
         env: &BTreeMap<String, Selection>,
         outer: &BTreeMap<String, Types>,
-        destinations: &BTreeMap<String, bool>,
+        destinations: &Destinations,
+        report: &mut ReportFamily,
     ) -> Result<(), Diagnostic> {
         family.scopes = outer.keys().cloned().collect();
         family.scopes.insert(family.name.clone());
@@ -229,7 +244,7 @@ impl Project<'_> {
                 source.bind(env, &self.selections).items(),
             );
         }
-        self.resolve_row_selectors(family, env, destinations)?;
+        self.resolve_row_selectors(family, env, destinations, report)?;
         if let Some((selector, span)) = &family.decl.entrypoint {
             let mut nodes = BTreeSet::new();
             if !selector.bind(&local, &self.selections).targets(&mut nodes) {
@@ -258,6 +273,9 @@ impl Project<'_> {
                     })?;
                     queue.extend(facts.imports.iter().filter_map(|(n, _)| n.clone()));
                     for (name, body) in &facts.contributions {
+                        if let Some((_, declaration)) = destinations.get(&name.name) {
+                            report(&member, name, declaration);
+                        }
                         if let Some(params) = outer.get(&name.name)
                             && let Some(capture) =
                                 facts.contribution_captures[body].iter().find(|k| {
@@ -283,7 +301,7 @@ impl Project<'_> {
         let mut scopes = outer.clone();
         scopes.insert(family.name.clone(), family.decl.params.clone());
         for child in &mut family.children {
-            self.resolve_entrypoints(child, &local, &scopes, destinations)?;
+            self.resolve_entrypoints(child, &local, &scopes, destinations, report)?;
         }
         Ok(())
     }
@@ -346,11 +364,11 @@ impl Project<'_> {
         variants
     }
 
-    pub(super) fn collect_families(
+    fn resolve_families(
         &self,
-        instance: &mut Instance,
-        prefix: &[String],
-    ) -> Result<(), Diagnostic> {
+        instance: &Instance,
+        report: &mut ReportFamily,
+    ) -> Result<Vec<FamilyInstance>, Diagnostic> {
         let mut declarations = BTreeMap::new();
         let mut contributions = Vec::new();
         let mut seen = BTreeSet::new();
@@ -393,6 +411,11 @@ impl Project<'_> {
         }
         for (node, name, body) in contributions {
             if let Some(family) = declarations.get_mut(&name.name) {
+                report(
+                    node,
+                    name,
+                    &(family.origin.0.clone(), family.decl.span.start),
+                );
                 if family.decl.inventory.is_none() {
                     let mut params = family.decl.params.clone();
                     for name in &self.facts[body].params {
@@ -412,8 +435,9 @@ impl Project<'_> {
                             continue;
                         }
                         family.row_params.insert(n.clone(), params.clone());
-                        pending
-                            .extend(self.facts[&n].imports.iter().filter_map(|(n, _)| n.clone()));
+                        if let Some(facts) = self.facts.get(&n) {
+                            pending.extend(facts.imports.iter().filter_map(|(n, _)| n.clone()));
+                        }
                     }
                     let additional: BTreeSet<_> = params
                         .keys()
@@ -474,18 +498,90 @@ impl Project<'_> {
                     config.bind(&BTreeMap::new(), &self.selections)
                 },
             )]);
+            let destinations = declarations
+                .iter()
+                .map(|(n, f)| {
+                    (
+                        n.clone(),
+                        (f.decl.guarded, (f.origin.0.clone(), f.decl.span.start)),
+                    )
+                })
+                .collect();
             for family in &mut roots {
-                self.resolve_entrypoints(
-                    family,
-                    &env,
-                    &BTreeMap::new(),
-                    &declarations
-                        .iter()
-                        .map(|(n, f)| (n.clone(), f.decl.guarded))
-                        .collect(),
-                )?;
+                self.resolve_entrypoints(family, &env, &BTreeMap::new(), &destinations, report)?;
             }
         }
+        Ok(roots)
+    }
+
+    // Resolve editor links using the same inventory selectors and family scopes as
+    // evaluation. No foreign option schemas are needed to navigate these names.
+    pub(crate) fn family_links(
+        mut self,
+        files: &BTreeSet<PathBuf>,
+    ) -> BTreeMap<Node, BTreeSet<Node>> {
+        self.defer_module_validation = true;
+        for path in files {
+            let _ = self.load(path, &path.with_extension("nix"));
+        }
+        let mut links = BTreeMap::<Node, BTreeSet<Node>>::new();
+        // Start at declarations as well as importers: a separate coordinator
+        // may compose the declaration, inventory, and contributions.
+        let mut importers = BTreeMap::<&Node, Vec<&Node>>::new();
+        let mut pending = Vec::new();
+        for (node, facts) in &self.facts {
+            if !facts.families.is_empty() {
+                pending.push(node);
+            }
+            for (target, _) in &facts.imports {
+                if let Some(target) = target {
+                    importers.entry(target).or_default().push(node);
+                }
+            }
+        }
+        let mut visited = BTreeSet::new();
+        while let Some(root) = pending.pop() {
+            if !visited.insert(root) {
+                continue;
+            }
+            pending.extend(importers.get(root).into_iter().flatten().copied());
+            let mut instance = Instance {
+                partial: true,
+                ..Instance::default()
+            };
+            let mut modules = vec![root];
+            let mut seen = BTreeSet::new();
+            while let Some(node) = modules.pop() {
+                if !seen.insert(node) {
+                    continue;
+                }
+                let Some(f) = self.facts.get(node) else {
+                    continue;
+                };
+                instance.open |= f.imports.iter().any(|(n, _)| n.is_none())
+                    || f.options.get(&[][..]) == Some(&None);
+                instance.modules.push((node.clone(), None));
+                instance
+                    .writes
+                    .extend(f.writes.iter().map(|w| (node.clone(), w.clone())));
+                modules.extend(f.imports.iter().filter_map(|(n, _)| n.as_ref()));
+            }
+            let _ = self.resolve_families(&instance, &mut |from, name, to| {
+                links
+                    .entry((from.0.clone(), name.span.start))
+                    .or_default()
+                    .insert(to.clone());
+            });
+        }
+        links
+    }
+
+    pub(super) fn collect_families(
+        &self,
+        instance: &mut Instance,
+        prefix: &[String],
+    ) -> Result<(), Diagnostic> {
+        let roots = self.resolve_families(instance, &mut |_, _, _| {})?;
         instance.families.extend(roots);
         self.collect_foreign_schema(instance, prefix)?;
         let mut destinations = BTreeSet::new();

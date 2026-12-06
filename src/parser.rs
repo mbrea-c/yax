@@ -303,6 +303,9 @@ fn decode(t: &Token) -> Result<String> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum NameRole {
     Type,
+    Namespace,
+    Receiver,
+    Method,
     Property,
     Parameter,
     Variable,
@@ -386,7 +389,7 @@ pub fn parse_tokens(tokens: Vec<Token<'_>>, mark: &mut dyn FnMut(usize, NameRole
             "mod" if next.is_some_and(|t| t.kind == Kind::Word) => {
                 let token = p.bump();
                 (p.mark)(token.span.start, NameRole::Keyword);
-                let key = p.named_key(NameRole::Type)?;
+                let key = p.named_key(NameRole::Namespace)?;
                 if modules.insert(key.name.clone(), published).is_some() {
                     return Err(Error::at(
                         key.span,
@@ -430,9 +433,9 @@ pub fn parse_tokens(tokens: Vec<Token<'_>>, mark: &mut dyn FnMut(usize, NameRole
                 if !matches!(p.cur().text, "pkg" | "input") {
                     return Err(p.error("type imports require a pkg:: or input:: module path"));
                 }
-                let mut path = vec![p.name(NameRole::Type)?];
+                let mut path = vec![p.name(NameRole::Namespace)?];
                 while p.take("::") {
-                    path.push(p.name(NameRole::Type)?);
+                    path.push(p.name(NameRole::Namespace)?);
                 }
                 if path[0] == "input" && path.len() < 2 {
                     return Err(p.error("expected input name"));
@@ -482,6 +485,7 @@ pub fn parse_tokens(tokens: Vec<Token<'_>>, mark: &mut dyn FnMut(usize, NameRole
                 let start = key.span.start;
                 let mut segments = Vec::new();
                 while p.take("::") {
+                    (p.mark)(key.span.start, NameRole::Namespace);
                     segments.push(key.name);
                     key = p.named_key(NameRole::Type)?;
                 }
@@ -815,12 +819,12 @@ impl<'a> Parser<'a, '_> {
         Ok(args)
     }
     fn method(&mut self, key: AttributeKey, declaration: bool) -> Result<Method> {
-        (self.mark)(key.span.start, NameRole::Function);
+        (self.mark)(key.span.start, NameRole::Method);
         let generics = self.type_parameters()?;
         self.expect("(")?;
         let receiver = self.cur().span.clone();
         self.expect("self")?;
-        (self.mark)(receiver.start, NameRole::Parameter);
+        (self.mark)(receiver.start, NameRole::Receiver);
         let mut params = Vec::new();
         let mut names = BTreeSet::from([String::from("self")]);
         while self.take(",") && self.cur().text != ")" {
@@ -1043,7 +1047,7 @@ impl<'a> Parser<'a, '_> {
                 let token = self.bump();
                 (self.mark)(token.span.start, NameRole::MethodOperator);
                 let key = self.key()?;
-                (self.mark)(key.span.start, NameRole::Function);
+                (self.mark)(key.span.start, NameRole::Method);
                 if constructor
                     && token.text == "::"
                     && self.cur().text == "{"
@@ -1492,6 +1496,9 @@ impl<'a> Parser<'a, '_> {
             name,
             parent,
             parameter,
+            index_binding: key,
+            value_use: value.span,
+            index_use: index.span,
             ty,
             source,
             destination,
@@ -1838,7 +1845,7 @@ impl<'a> Parser<'a, '_> {
             let contract = self.named_key(NameRole::Type)?;
             self.expect(">")?;
             self.expect("::")?;
-            let method = self.named_key(NameRole::Function)?;
+            let method = self.named_key(NameRole::Method)?;
             self.expect("(")?;
             let receiver = self.call_argument()?;
             let mut form = Form::Qualified(target, contract, method, Box::new(receiver));
@@ -1881,9 +1888,14 @@ impl<'a> Parser<'a, '_> {
         } else if matches!(self.cur().text, "pkg" | "input")
             && self.tokens.get(self.i + 1).is_some_and(|t| t.text == "::")
         {
-            let mut path = vec![self.name(NameRole::Type)?];
+            let mut path = vec![self.name(NameRole::Namespace)?];
             while self.take("::") {
-                path.push(self.name(NameRole::Type)?);
+                let role = if self.tokens.get(self.i + 1).is_some_and(|t| t.text == "::") {
+                    NameRole::Namespace
+                } else {
+                    NameRole::Type
+                };
+                path.push(self.name(role)?);
             }
             Form::ModuleRef(path)
         } else if self.is_lambda_head() {

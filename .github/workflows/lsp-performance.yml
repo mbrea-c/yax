@@ -1,0 +1,73 @@
+name: LSP performance
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Nix for package manifest evaluation
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends nix-bin
+          export NIX_REMOTE="local?root=$RUNNER_TEMP/bench-store"
+          nix-store --init
+          echo "NIX_REMOTE=$NIX_REMOTE" >> "$GITHUB_ENV"
+
+      - name: Build candidate
+        id: build
+        run: cargo build --release --locked
+
+      - name: Check out pull request base
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: bench-base
+          persist-credentials: false
+
+      - name: Measure pull request base
+        id: base
+        if: github.event_name == 'pull_request' && hashFiles('bench-base/benchmarks/lsp.py') != ''
+        run: |
+          cargo build --release --locked --manifest-path bench-base/Cargo.toml --target-dir "$RUNNER_TEMP/base-target"
+          python3 benchmarks/lsp.py "$RUNNER_TEMP/base-target/release/yax" \
+            --record-only --json "$RUNNER_TEMP/lsp-base.json"
+
+      - name: Check candidate performance
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          BASE_RESULT: ${{ steps.base.outcome }}
+        run: |
+          baseline=()
+          if [[ "$BASE_RESULT" == success ]]; then
+            baseline=(--baseline "$RUNNER_TEMP/lsp-base.json")
+          else
+            echo 'Absolute budgets only. No complete pull request base benchmark is available.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo '## Yax LSP performance' >> "$GITHUB_STEP_SUMMARY"
+          python3 benchmarks/lsp.py target/release/yax "${baseline[@]}" \
+            --json "$RUNNER_TEMP/lsp-candidate.json" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Save benchmark samples
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lsp-performance
+          path: ${{ runner.temp }}/lsp-*.json
+          if-no-files-found: warn

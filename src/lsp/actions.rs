@@ -33,6 +33,13 @@ impl Documents {
             if start > end || start > site.end || end < site.start || !requested(params, kind) {
                 return;
             }
+            if kind == "refactor.rewrite" {
+                let mut revised = source.clone();
+                revised.replace_range(affected.clone(), &replacement);
+                if parser::parse(&revised).is_err() {
+                    return;
+                }
+            }
             let edit = json!({"range":range(source,&affected),"newText":replacement});
             let changes = if self.versioned_edits {
                 json!({"documentChanges":[{"textDocument":{"uri":uri,"version":self.versions[path].1},"edits":[edit]}]})
@@ -68,7 +75,7 @@ impl Documents {
                 Form::Variant(_, _, fields) => fields,
                 _ => continue,
             };
-            for (keys, value) in fields {
+            for (field, (keys, value)) in fields.iter().enumerate() {
                 let first = &keys[0];
                 let last = keys.last().unwrap();
                 let site = first.span.start..value.span.end;
@@ -102,21 +109,14 @@ impl Documents {
                 if !matches!(e.form, Form::Record(_)) {
                     continue;
                 }
-                if keys.len() > 1 {
-                    // Replace just the final dot and wrap the value. Preserve comments around the path.
-                    let previous = &keys[keys.len() - 2];
-                    let between = &source[previous.span.end..last.span.start];
-                    if between.trim() == "." {
-                        let prefix = &source[first.span.start..previous.span.end];
-                        let tail = &source[last.span.start..value.span.end];
-                        offer(
-                            "Expand dotted attribute",
-                            "refactor.rewrite",
-                            site.clone(),
-                            site.clone(),
-                            format!("{prefix}: {{ {tail} }}"),
-                        );
-                    }
+                if let Some((affected, replacement)) = expand_dotted(source, fields, field) {
+                    offer(
+                        "Expand dotted attribute",
+                        "refactor.rewrite",
+                        site.clone(),
+                        affected,
+                        replacement,
+                    );
                 }
                 if let Form::Record(inner) = &value.form
                     && inner.constructor.is_none()
@@ -143,6 +143,82 @@ impl Documents {
         }
         actions
     }
+}
+
+// Nest the entire prefix. Moving a sibling across an unrelated field is safe
+// for record definitions, but keep comments and module statements in place.
+fn expand_dotted(source: &str, fields: &Fields, field: usize) -> Option<(Span, String)> {
+    let keys = &fields[field].0;
+    if keys.len() < 2 {
+        return None;
+    }
+    let depth = keys.len() - 1;
+    let shared = |other: &[crate::syntax::AttributeKey]| {
+        other.len() > depth
+            && other
+                .iter()
+                .zip(keys)
+                .take(depth)
+                .all(|(a, b)| a.name == b.name)
+    };
+    let first = fields.iter().position(|(ks, _)| shared(ks))?;
+    let last = fields.iter().rposition(|(ks, _)| shared(ks))?;
+    let start = fields[first].0[0].span.start;
+    let end = fields[last].1.span.end;
+    let mut siblings = String::new();
+    let mut rest = String::new();
+    // Add one indentation level to field starts. Values can contain multiline
+    // string literals, so preserve their original bytes.
+    let line_prefix = source[..start].rsplit('\n').next()?;
+    let indent =
+        (line_prefix.trim().is_empty() && first != last && source[start..end].contains('\n'))
+            .then_some(line_prefix);
+    let newline = if source[start..end].contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut previous_end = start;
+    let interleaved = fields[first..=last].iter().any(|(ks, _)| !shared(ks));
+    for (ks, v) in &fields[first..=last] {
+        let gap = &source[previous_end..ks[0].span.start];
+        if !parser::scan(gap).all(|t| {
+            t.is_ok_and(|t| {
+                matches!(t.text, "," | ";")
+                    || t.kind == Kind::Eof
+                    || !interleaved && t.kind == Kind::Comment
+            })
+        }) {
+            return None;
+        }
+        if shared(ks) {
+            if has_comment(&source[ks[0].span.start..ks[depth].span.start]) {
+                return None;
+            }
+            if let Some(indent) = indent {
+                if previous_end == start {
+                    siblings.push_str(newline);
+                    siblings.push_str(indent);
+                    siblings.push_str("  ");
+                }
+                siblings.push_str(&gap.replace('\n', "\n  "));
+            } else {
+                siblings.push_str(gap);
+            }
+            siblings.push_str(&source[ks[depth].span.start..v.span.end]);
+        } else {
+            rest.push_str(gap);
+            rest.push_str(&source[ks[0].span.start..v.span.end]);
+        }
+        previous_end = v.span.end;
+    }
+    let prefix = &source[start..fields[first].0[depth - 1].span.end];
+    let replacement = if let Some(indent) = indent {
+        format!("{prefix}: {{{siblings}{newline}{indent}}}{rest}")
+    } else {
+        format!("{prefix}: {{ {siblings} }}{rest}")
+    };
+    Some((start..end, replacement))
 }
 
 fn has_comment(text: &str) -> bool {

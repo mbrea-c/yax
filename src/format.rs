@@ -42,7 +42,10 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
             patterns.insert(offset);
         } else if role == NameRole::MethodOperator {
             selectors.insert(offset);
-        } else if matches!(role, NameRole::Property | NameRole::Function) {
+        } else if matches!(
+            role,
+            NameRole::Property | NameRole::Function | NameRole::Method
+        ) {
             names.insert(offset);
         }
     })?;

@@ -687,14 +687,18 @@ and CLI first, then introduce `package.yax` and typed native inputs gradually.
 
 Associate `*.yax` with the language ID `yax` and configure a stdio language
 server with the command `["yax", "lsp"]`. The server checks unsaved buffers,
-including imports open in the same editor.
+including imports open in the same editor. Formatting runs independently of
+package checking and Nix evaluation. After a pause in typing, the server checks
+affected documents in the background. Clients with LSP work-done progress can
+show the file being checked or the package being indexed.
 
 | Editor operation | Yax support |
 | --- | --- |
-| Go to definition | Jump to a binding or parameter, import, type declaration, source-backed field, or method. Yax follows native package outputs and type re-exports when it can trace them to source. |
+| Go to definition | Jump to a binding, parameter, import, type declaration, source-backed field, or method. From a contribution or a `within` clause, jump to the family declaration. Yax follows native package outputs and type re-exports when it can trace them to source. |
+| References and document highlights | Find uses of a named module, family, row parameter, or local binding. Family references follow imports and selected entrypoints across the package. |
 | Completion | Suggest names in scope, types, import paths, fields after `.`, and methods after `:` or `::`. For example, `[1, 2]:` offers `map` and `filter`. The receiver type determines the suggestions. |
 | Code actions | Fix `{ port = 22 }` to use `:`, switch between `{ host: host }` and `{ host }`, or expand and flatten dotted attribute paths. |
-| Hover and diagnostics | Inspect inferred types and see parse and type errors as you edit. |
+| Hover and diagnostics | Inspect inferred types, module and family signatures, and Nix option patterns. Clients that prefer Markdown receive Yax code blocks for syntax highlighting. Parse and type errors appear as you edit. |
 
 A plain Nix import opens the `.nix` file. Its value has type `Dyn`, so the
 editor needs a Yax type to suggest its fields. Builtin methods such as `map`
@@ -778,3 +782,45 @@ The end-to-end suite requires `nix` with flakes support and `nix-instantiate` on
 your path. It launches the binary, evaluates generated files with Nix, exercises
 all three flake dependency directions offline, and exchanges framed JSON-RPC
 messages with a running language server.
+
+### LSP performance
+
+Run the editor benchmarks against an optimized server from the dev shell.
+
+```sh
+cargo build --release --locked
+python3 benchmarks/lsp.py target/release/yax --json target/lsp-bench.json
+```
+
+The harness drives a real `yax lsp` process over stdio and checks the returned
+edits, types, locations, tokens and diagnostics. A local stand-in for the Nix
+evaluator holds an option query open while the client formats both the buffer
+being checked and a second open buffer. Other cases use a 256-host document
+and a package with 32 extra discoverable modules. The typing case sends eight
+edits per burst and includes the diagnostics debounce in the measured latency.
+CPU is total server CPU time, including startup, divided by the number of bursts.
+
+| Operation | Budget |
+| --- | ---: |
+| Format during Nix evaluation | 40 ms p95, 250 ms maximum |
+| Semantic tokens after an edit | 50 ms p95 |
+| Cached hover | 15 ms p95 |
+| Cross-file family definition after an edit | 75 ms p95 |
+| Final edit to diagnostics | 650 ms p95 |
+| Server CPU per eight-edit burst | 60 ms mean |
+
+GitHub Actions runs the benchmarks on pull requests and pushes to `main`.
+When the pull request base contains the suite, CI builds both revisions on the
+same runner and measures them with the candidate harness. A case also fails
+if its median (mean for CPU) rises by more than 50% and exceeds the per-case
+noise allowance in `BUDGETS`. The job summary shows the timings and the
+artifact contains the raw samples. To compare two local runs, pass
+`--baseline target/lsp-bench.json` when benchmarking the second binary.
+
+`nix flake check` includes the absolute budgets. To build just that check on
+Linux x86-64, run the following command. A fresh build prints the timings in
+the build log.
+
+```sh
+nix build --no-link -L .#checks.x86_64-linux.lsp-performance
+```
