@@ -316,6 +316,7 @@ pub enum NameRole {
     MethodOperator,
     Variant,
     FieldSeparator,
+    AdjacentSettingSeparator,
     StatementEnd,
     ModuleItemStart,
     IndexStart,
@@ -1154,7 +1155,9 @@ impl<'a> Parser<'a, '_> {
         let mut method_names = BTreeSet::new();
         let mut keys = BTreeSet::<Vec<String>>::new();
         let first = self.i;
+        let mut next_after_setting = None;
         while !self.take("}") {
+            let member = self.i;
             let span = self.cur().span.clone();
             if statements.is_some() && self.i != first {
                 (self.mark)(span.start, NameRole::ModuleItemStart);
@@ -1316,8 +1319,19 @@ impl<'a> Parser<'a, '_> {
             } else {
                 value
             };
-            fields.push((key, value));
             self.field_separator()?;
+            if statements.is_some()
+                && !matches!(key.as_slice(), [k] if matches!(k.name.as_str(), "options" | "config" | "freeformType"))
+            {
+                if next_after_setting == Some(member) {
+                    (self.mark)(
+                        self.tokens[member - 1].span.start,
+                        NameRole::AdjacentSettingSeparator,
+                    );
+                }
+                next_after_setting = Some(self.i);
+            }
+            fields.push((key, value));
         }
 
         (self.mark)(

@@ -291,7 +291,6 @@ discover modules from ./features; contribute Homes { home.stateVersion: "24.05" 
   config: {
     nested: module {
       x: 1,
-
       y: 2,
     },
   },
@@ -301,6 +300,28 @@ Root
 "#;
     for input in [source, expected] {
         assert_eq!(ok(w.stdin(&["fmt", "-"], input.as_bytes())), expected);
+    }
+}
+
+#[test]
+fn formatter_groups_option_assignments_in_contributions() {
+    let w = Workspace::new();
+    let expected = r#"module Fleet {
+  contribute Systems({ inputs, config, ... }) {
+    import modules [inputs.home-manager.nixosModules.home-manager];
+
+    system.stateVersion: "24.05",
+    "home-manager".extraSpecialArgs.inputs: inputs,
+    # Forward the system configuration.
+    "home-manager".extraSpecialArgs.nixosConfig: config,
+  }
+}
+
+Fleet
+"#;
+    let spaced = expected.replace("    \"home-manager\"", "\n    \"home-manager\"");
+    for source in [spaced.as_str(), expected] {
+        assert_eq!(ok(w.stdin(&["fmt", "-"], source.as_bytes())), expected);
     }
 }
 

@@ -14,6 +14,7 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
     let mut patterns = BTreeSet::new();
     let mut fields = BTreeSet::new();
     let mut field_separators = BTreeSet::new();
+    let mut adjacent_settings = BTreeSet::new();
     let mut selectors = BTreeSet::new();
     let mut names = BTreeSet::new();
     let file = parse_tokens(tokens.clone(), &mut |offset, role| {
@@ -36,6 +37,8 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
             fields.insert(offset);
         } else if role == NameRole::FieldGroup {
             fields.insert(offset);
+        } else if role == NameRole::AdjacentSettingSeparator {
+            adjacent_settings.insert(offset);
         } else if role == NameRole::FieldSeparator {
             field_separators.insert(offset);
         } else if role == NameRole::PatternDelimiter {
@@ -67,7 +70,7 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
         if token.kind != Kind::Comment {
             // Mark the last printed token of the previous member so an inline
             // comment stays with it and a leading comment follows the blank line.
-            if next_starts_item {
+            if next_starts_item && !adjacent_settings.contains(&offset) {
                 item_ends.insert(token.span.end);
             }
             next_starts_item = module_item_starts.contains(&offset);

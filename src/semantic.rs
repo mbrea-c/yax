@@ -216,6 +216,7 @@ fn category(t: &Token, role: Option<&NameRole>, prev: &str) -> Option<&'static s
             | NameRole::OptionalDelimiter
             | NameRole::CompactFieldGroup
             | NameRole::FieldSeparator
+            | NameRole::AdjacentSettingSeparator
             | NameRole::FieldGroup => return None,
             NameRole::MethodOperator => "operator",
             NameRole::FamilyKeyword | NameRole::Keyword => "keyword",
