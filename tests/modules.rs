@@ -519,6 +519,59 @@ fn module_valued_entrypoints_check_each_selected_graph() {
 }
 
 #[test]
+fn dependent_list_parameters_check_each_contribution_in_its_destination() {
+    let w = Workspace::new();
+    let src = include_str!("fixtures/row-parameters.yax");
+    let check = |text: &str| {
+        w.write("rows.yax", text);
+        w.cli(&["check", "rows.yax", "--module", "Fleet"])
+    };
+    ok(check(src));
+    let formatted = ok(w.stdin(&["fmt", "-"], src.as_bytes()));
+    assert_eq!(formatted, ok(w.stdin(&["fmt", "-"], formatted.as_bytes())));
+    assert!(formatted.contains("requires { host: Host }"));
+    let narrow = ok(w.stdin(&["fmt", "--max-width", "35", "-"], src.as_bytes()));
+    assert_eq!(
+        narrow,
+        ok(w.stdin(&["fmt", "--max-width", "35", "-"], narrow.as_bytes()))
+    );
+    for (before, after, error) in [
+        ("from host.users", "from host.name", "expects List<User>"),
+        (
+            "requires { host: Host }",
+            "requires { host: String }",
+            "requirement type",
+        ),
+        (
+            "requires { host } from",
+            "requires { user } from",
+            "cyclic parameter",
+        ),
+        (
+            "requires { host } from",
+            "requires { missing } from",
+            "unknown row parameter",
+        ),
+        ("when user.manageHome", "when user.login", "Bool"),
+        ("homes[user.login]", "homes[user.manageHome]", "String"),
+        (
+            "accounts[user.login]",
+            "accounts[user.manageHome]",
+            "String",
+        ),
+        ("enabled: true", "enabled: 3", "expects Bool"),
+        ("enabled: true", "typo: true", "typo"),
+        (
+            "contribute Homes { import modules [Shell]; }",
+            "contribute Unknown {}",
+            "unknown family",
+        ),
+    ] {
+        fails(check(&src.replace(before, after)), error);
+    }
+}
+
+#[test]
 fn foreign_keyed_destinations_come_from_the_evaluators_imports() {
     let w = Workspace::new();
     // A tiny evaluator with the same public options API as lib.evalModules.

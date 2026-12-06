@@ -34,8 +34,14 @@ fn resolve<'a>(expr: &'a Expr, env: &BTreeMap<&'a str, NameRole>, roles: &mut Ro
             if let Some(a) = &m.pattern.alias {
                 local.insert(&a.name, NameRole::Parameter);
             }
-            for e in m.expressions() {
-                resolve(e, &local, roles, false);
+            for (e, params) in m.scoped_expressions() {
+                let mut scope = local.clone();
+                scope.extend(
+                    params
+                        .into_iter()
+                        .map(|p| (p.name.as_str(), NameRole::Parameter)),
+                );
+                resolve(e, &scope, roles, false);
             }
         }
         Form::ModuleRef(_) | Form::Native(..) => {}
@@ -156,7 +162,7 @@ fn resolve<'a>(expr: &'a Expr, env: &BTreeMap<&'a str, NameRole>, roles: &mut Ro
                 resolve(value, env, roles, false);
             }
         }
-        Form::Binary(_, a, b) | Form::ComputedSelect(a, b) => {
+        Form::Binary(_, a, b) | Form::KeyedField(a, b) | Form::ComputedSelect(a, b) => {
             resolve(a, env, roles, false);
             resolve(b, env, roles, false);
         }

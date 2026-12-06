@@ -471,10 +471,32 @@ pub enum Form {
     Call(Box<Expr>, Box<Expr>),
     Select(Box<Expr>, AttributeKey),
     ComputedSelect(Box<Expr>, Box<Expr>),
+    KeyedField(Box<Expr>, Box<Expr>),
     Cast(Box<Expr>, Annotation),
     Import(String),
     If(Box<Expr>, Box<Expr>, Box<Expr>),
     Binary(BinaryOp, Box<Expr>, Box<Expr>),
+}
+
+#[derive(Clone, Debug)]
+pub struct RowParam {
+    pub key: AttributeKey,
+    pub ty: Annotation,
+    pub requires: Vec<Parameter>,
+    pub source: Expr,
+    pub entrypoint: Option<Expr>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RowFamily {
+    pub name: AttributeKey,
+    pub parent: Option<AttributeKey>,
+    pub requires: Vec<Parameter>,
+    pub condition: Option<Expr>,
+    pub destination: Vec<AttributeKey>,
+    pub key: Expr,
+    pub entrypoint: Option<Expr>,
+    pub evaluator: Option<Expr>,
 }
 
 #[derive(Clone, Debug)]
@@ -493,6 +515,8 @@ pub struct Family {
 pub struct ConfigModule {
     pub span: Span,
     pub params: Vec<Parameter>,
+    pub rows: Vec<RowParam>,
+    pub routes: Vec<RowFamily>,
     pub families: Vec<Family>,
     pub contributions: Vec<(AttributeKey, Expr)>,
     pub pattern: Pattern,
@@ -505,10 +529,6 @@ pub struct ConfigModule {
 }
 
 impl ConfigModule {
-    pub fn expressions(&self) -> impl Iterator<Item = &Expr> {
-        self.scoped_expressions().map(|(expr, _)| expr)
-    }
-
     pub fn scoped_expressions(&self) -> impl Iterator<Item = (&Expr, Vec<&AttributeKey>)> {
         let families = self.families.iter().flat_map(|f| {
             let mut inherited = Vec::new();
@@ -544,5 +564,68 @@ impl ConfigModule {
             )
             .map(|expr| (expr, Vec::new()))
             .chain(families)
+            .chain(self.rows.iter().flat_map(move |r| {
+                std::iter::once((&r.source, false))
+                    .chain(r.entrypoint.iter().map(|e| (e, true)))
+                    .map(move |(e, own)| {
+                        let mut scope = self.row_scope(&r.requires);
+                        if own {
+                            scope.push(&r.key);
+                        }
+                        (e, scope)
+                    })
+            }))
+            .chain(self.routes.iter().flat_map(move |r| {
+                r.condition
+                    .iter()
+                    .chain([&r.key])
+                    .chain(&r.entrypoint)
+                    .chain(&r.evaluator)
+                    .map(move |e| {
+                        let scope = self
+                            .route_chain(r)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .flat_map(|f| self.row_scope(&f.requires))
+                            .collect();
+                        (e, scope)
+                    })
+            }))
+    }
+
+    pub fn route_chain<'a>(&'a self, route: &'a RowFamily) -> Result<Vec<&'a RowFamily>> {
+        let mut chain = vec![route];
+        while let Some(parent) = chain.last().and_then(|r| r.parent.as_ref()) {
+            let next = self
+                .routes
+                .iter()
+                .find(|r| r.name.name == parent.name)
+                .ok_or_else(|| {
+                    Error::at(
+                        parent.span.clone(),
+                        "unknown enclosing parameterized family",
+                    )
+                })?;
+            if chain.iter().any(|r| r.name.name == next.name.name) {
+                return Err(Error::at(parent.span.clone(), "cyclic family nesting"));
+            }
+            chain.push(next);
+        }
+        chain.reverse();
+        Ok(chain)
+    }
+
+    fn row_scope(&self, requires: &[Parameter]) -> Vec<&AttributeKey> {
+        let mut result = Vec::new();
+        let mut pending: Vec<_> = requires.iter().map(|p| p.key.name.as_str()).collect();
+        while let Some(name) = pending.pop() {
+            if let Some(row) = self.rows.iter().find(|r| r.key.name == name)
+                && !result.iter().any(|k: &&AttributeKey| k.name == name)
+            {
+                result.push(&row.key);
+                pending.extend(row.requires.iter().map(|p| p.key.name.as_str()));
+            }
+        }
+        result
     }
 }

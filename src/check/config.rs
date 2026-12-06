@@ -1,6 +1,7 @@
 use super::*;
 
 mod families;
+mod rows;
 pub(crate) mod selection;
 use crate::modules::{discovery_files, source, source_path};
 use crate::parser::parse;
@@ -173,9 +174,23 @@ pub(crate) struct Facts {
     pub reads: BTreeSet<OptionPath>,
 }
 #[derive(Clone)]
+pub(crate) struct RowSelector {
+    pub bindings: Vec<(String, Selection)>,
+    pub params: Types,
+    pub selector: Selection,
+    pub span: Span,
+    pub local: bool,
+    pub many: bool,
+    pub neutral: bool,
+    pub optional: bool,
+}
+#[derive(Clone)]
 pub(crate) struct FamilyFacts {
-    pub parameter: String,
-    pub source: Selection,
+    pub row_selectors: Vec<RowSelector>,
+    pub inventory: Option<(String, Selection)>,
+    pub row_types: Types,
+    pub bindings: Vec<(String, Selection)>,
+    pub guarded: bool,
     pub entrypoint: Option<(Selection, Span)>,
     pub parent: Option<String>,
     pub path: OptionPath,
@@ -561,7 +576,11 @@ impl Checker<'_> {
         let mut config = config.nix;
         let mut slots = String::new();
         let mut adapter = String::new();
-        if !m.families.is_empty() || !m.contributions.is_empty() {
+        if !m.families.is_empty()
+            || !m.routes.is_empty()
+            || !m.rows.is_empty()
+            || !m.contributions.is_empty()
+        {
             adapter = format!(
                 "yaxProject = ({}); ",
                 include_str!("config/project-module.nix")
@@ -626,8 +645,14 @@ impl Checker<'_> {
         self.facts.insert(start, facts);
         let (_, mut nix) = self.pattern_lambda(&pattern, &body, &param_env, None)?;
         if !param_bindings.is_empty() {
+            let names = m
+                .params
+                .iter()
+                .map(|p| quote(&p.key.name))
+                .collect::<Vec<_>>()
+                .join(" ");
             nix = format!(
-                "{{ _type = \"yax-family-module\"; __yaxBind = yaxParams: let {param_bindings}in {nix}; }}"
+                "{{ _type = \"yax-family-module\"; __yaxParamNames = [ {names} ]; __yaxBind = yaxParams: let {param_bindings}in {nix}; }}"
             );
         }
         Ok((module_value_type(self.context, self.path, start, name), nix))
@@ -820,6 +845,14 @@ impl Checker<'_> {
         facts: &mut Facts,
         bindings: &BTreeMap<String, Selection>,
     ) -> Result<()> {
+        if let Form::KeyedField(key, value) = &expr.form {
+            let mut nested = path.to_vec();
+            nested.push(match &key.form {
+                Form::String(s) => s.clone(),
+                _ => "<computed key>".into(),
+            });
+            return self.module_writes(value, &nested, facts, bindings);
+        }
         if let Form::Record(record) = &expr.form
             && record.constructor.is_none()
             && record.methods.is_empty()

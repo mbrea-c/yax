@@ -417,6 +417,7 @@ fn emit(
                 format!("(args: let {vars} in {body})")
             }
         }
+        KeyedField(k, v) => format!("{{ ${{{}}} = {}; }}", sub(k), sub(v)),
         ComputedSelect(v, k) => format!("(builtins.getAttr ({}) ({}))", sub(k), sub(v)),
         Select(v, k) => format!("({}).{}", sub(v), quote(&k.name)),
         Method(v, k, MethodAccess::Unbound) if matches!(&v.form, Var(name) if declarations.enums.contains(name)) =>

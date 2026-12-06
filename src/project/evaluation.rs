@@ -39,6 +39,7 @@ struct Instance {
     write_types: BTreeMap<OptionPath, Type>,
     family: bool,
     params: Option<Types>,
+    member_params: BTreeMap<Node, Types>,
     evaluated_output: bool,
     templates: BTreeMap<(OptionPath, String), Instance>,
     projected: BTreeMap<Node, BTreeSet<String>>,
@@ -553,7 +554,11 @@ impl Project<'_> {
                 continue;
             }
             let spec = Specialization {
-                params: instance.params.clone(),
+                params: instance
+                    .member_params
+                    .get(node)
+                    .cloned()
+                    .or_else(|| instance.params.clone()),
                 args: args.clone(),
                 pkgs: instance.pkgs.clone(),
                 config: Some(instance.config_for(&config, &self.facts[node], args.as_ref())),

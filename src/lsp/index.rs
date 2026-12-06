@@ -230,7 +230,7 @@ impl<'a> Index<'a> {
                 self.visit(a);
                 self.visit(b);
             }
-            Binary(_, a, b) | Call(a, b) | ComputedSelect(a, b) => {
+            Binary(_, a, b) | Call(a, b) | KeyedField(a, b) | ComputedSelect(a, b) => {
                 self.visit(a);
                 self.visit(b);
             }

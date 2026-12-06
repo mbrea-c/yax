@@ -346,11 +346,17 @@ impl Checker<'_> {
                     .map(str::to_owned)
                     .collect(),
             );
+            let captures = facts.contribution_captures[&node]
+                .intersection(&facts.params)
+                .map(|n| quote(n))
+                .collect::<Vec<_>>()
+                .join(" ");
             facts.contributions.push((name.clone(), node));
-            contributions
-                .entry(name.name.clone())
-                .or_default()
-                .push(format!("(params: let member = yaxProject [] params params null true ({}); in if definition ? key then {{ key = definition.key + {}; imports = [ member ]; }} else member)", value.nix, quote(&format!(":contribution:{}", name.span.start))));
+            let index = name.span.start;
+            contributions.entry(name.name.clone()).or_default().push(format!(
+                "{{ value = ({}); id = {}; origin = (definition.key or \"anonymous\") + {}; captures = [ {captures} ]; __functor = slot: params: let member = yaxProject [] params params null true slot.value; in if definition ? key then {{ key = definition.key + slot.id; imports = [ member ]; }} else member; }}",
+                value.nix, quote(&format!(":contribution:{index}")),quote(&format!(":contribution:{index}"))
+            ));
         }
         let mut slots = String::new();
         for (name, values) in contributions {
@@ -562,8 +568,11 @@ impl Checker<'_> {
             facts.families.insert(
                 f.name.name.clone(),
                 FamilyFacts {
-                    parameter: f.parameter.name.clone(),
-                    source: source_selection,
+                    row_selectors: Vec::new(),
+                    inventory: Some((f.parameter.name.clone(), source_selection)),
+                    row_types: Types::new(),
+                    bindings: Vec::new(),
+                    guarded: false,
                     entrypoint,
                     parent: f.parent.as_ref().map(|n| n.name.clone()),
                     path,
@@ -573,7 +582,10 @@ impl Checker<'_> {
                 },
             );
         }
-        facts.composes |= !defs.is_empty();
+        if !module.rows.is_empty() || !module.routes.is_empty() {
+            self.compile_rows(module, env, facts, whole, &mut options, &mut configs)?;
+        }
+        facts.composes |= !defs.is_empty() || !module.routes.is_empty();
         let opts = options.into_iter().fold("{}".to_string(), |a, b| {
             format!("({whole}.lib.recursiveUpdate {a} ({b}))")
         });

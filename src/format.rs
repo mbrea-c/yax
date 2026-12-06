@@ -120,9 +120,14 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
             && prev != "."
             && !matches!(next, "=" | "." | ":");
         let closes_group = matches!(s, "}" | ")" | "]" | ">")
-            && groups.last().is_some_and(|&(vertical, _)| vertical);
+            && groups.last().is_some_and(|&(vertical, _, _)| vertical);
         let family_token = family_tokens.contains(&t.span.start);
-        if family_token && matches!(s, "params" | "for" | "at" | "entrypoint" | "using") {
+        if family_token
+            && matches!(
+                s,
+                "params" | "for" | "requires" | "from" | "when" | "at" | "entrypoint" | "using"
+            )
+        {
             newline = true;
         }
         let closes = closes_group || (s == "in" && is_keyword && !family_token);
@@ -153,7 +158,11 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
         newline = false;
         match s {
             "(" | "[" | "<" | "{" | "${" => {
-                groups.push((vertical, fields.contains(&t.span.start)));
+                groups.push((
+                    vertical,
+                    fields.contains(&t.span.start),
+                    indices.contains(&t.span.start),
+                ));
                 if vertical {
                     indent += 1;
                     newline = true;
@@ -166,22 +175,28 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
                 indent += 1;
                 newline = true
             }
-            "family" if family_token => indent += 1,
+            "family" | "param" if family_token => indent += 1,
             ";" => {
                 if family_token {
                     indent -= 1;
                 }
                 newline = true;
             }
-            "," if groups.last().is_some_and(|&(vertical, _)| vertical) => newline = true,
+            "," if groups.last().is_some_and(|&(vertical, _, _)| vertical) => newline = true,
             _ => {}
         }
         // The next closing bracket belongs to the current list, even when
         // this token just closed a nested group. Emit the comma before comments.
         if statement_ends.contains(&t.span.start) {
             newline = true;
-        } else if (next == "]" && s != "[" && groups.last().is_some_and(|&(vertical, _)| vertical))
-            || (next == "}" && !matches!(s, "{" | ";") && groups.last() == Some(&(true, true)))
+        } else if (next == "]"
+            && s != "["
+            && groups
+                .last()
+                .is_some_and(|&(vertical, _, index)| vertical && !index))
+            || (next == "}"
+                && !matches!(s, "{" | ";")
+                && groups.last() == Some(&(true, true, false)))
         {
             out.push(',');
         }

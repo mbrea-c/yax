@@ -127,7 +127,10 @@ fn uses(expr: &Expr, scope: &Scope, paths: &mut Paths) {
         | Form::Select(v, _)
         | Form::Cast(v, _)
         | Form::ImportLookup(v) => uses(v, scope, paths),
-        Form::ComputedSelect(a, b) | Form::Call(a, b) | Form::Binary(_, a, b) => {
+        Form::KeyedField(a, b)
+        | Form::ComputedSelect(a, b)
+        | Form::Call(a, b)
+        | Form::Binary(_, a, b) => {
             uses(a, scope, paths);
             uses(b, scope, paths);
         }

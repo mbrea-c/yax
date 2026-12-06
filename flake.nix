@@ -86,6 +86,8 @@
             yax compile "$TMPDIR/family-args.yax"
             cp ${./tests/fixtures/entrypoints.yax} "$TMPDIR/entrypoints.yax"
             yax compile "$TMPDIR/entrypoints.yax"
+            cp ${./tests/fixtures/row-parameters.yax} "$TMPDIR/rows.yax"
+            yax compile "$TMPDIR/rows.yax"
             nix --extra-experimental-features 'nix-command flakes' eval --offline --impure --expr '
               let
                 lib = import ${nixpkgs}/lib;
@@ -108,12 +110,26 @@
                     config.familyParamsLeaked = config._module.args ? host || config._module.args ? user;
                   }; }
                 ]; }).config.systems;
+                duplicate = (lib.evalModules { modules = [
+                  (import (builtins.getEnv "TMPDIR" + "/rows.nix"))
+                  { inventory = [ { name = "desktop"; users = []; } ]; }
+                ]; }).config.systems;
+                rows = (lib.evalModules { modules = [ (import (builtins.getEnv "TMPDIR" + "/rows.nix")) ]; }).config.systems;
                 users = { manuel.userName = "manuel"; guest.userName = "guest"; };
                 hosts = fleet {
                   nixframe = { label = "laptop"; inherit users; };
                   minikit = { label = "desktop"; users.manuel.userName = "manuel"; };
                 };
-              in assert selected.nixframe.devices == [ "rtl-sdr" ];
+              in assert !(builtins.tryEval (builtins.attrNames duplicate)).success;
+              assert builtins.attrNames rows.desktop.accounts == [ "alice" "bob" ];
+              assert rows.desktop.accounts.alice.enabled && rows.desktop.accounts.bob.enabled;
+              assert rows.desktop.homes.alice.login == "alice" && rows.desktop.homes.bob.login == "bob";
+              assert rows.desktop.devices == [ "rtl-sdr" ];
+              assert lib.sort builtins.lessThan rows.desktop.logins == [ "alice" "bob" ];
+              assert rows.server.accounts.alice.enabled && rows.server.accounts.service.enabled;
+              assert rows.server.homes == {} && rows.server.devices == [];
+              assert lib.sort builtins.lessThan rows.server.logins == [ "alice" "service" ];
+              assert selected.nixframe.devices == [ "rtl-sdr" ];
               assert selected.nixframe.systemLabel == "laptop";
               assert selected.nixframe.homes.manuel.radioUser == "manuel";
               assert !selected.nixframe.homes.manuel.familyParamsLeaked;

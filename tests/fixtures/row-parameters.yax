@@ -1,0 +1,61 @@
+struct User { login: String, manageHome: Bool, entrypoint: Module }
+struct Host { name: String, users: List<User> }
+
+module Login {
+  contribute Systems params(user) {
+    accounts[user.login]: { enabled: true },
+  }
+}
+
+module Desktop {
+  import modules [Login];
+  contribute Homes { import modules [Shell]; }
+}
+
+module Shell params(user: User) {
+  options: { login: Opt::new(Str {}) },
+  config: { login: user.login },
+  contribute Systems { devices: ["rtl-sdr"] }
+}
+
+module Account {
+  options: { enabled: Opt::new(Bool {}) },
+}
+
+module Fleet({ config, ... }) {
+  param(host: Host) from config.inventory;
+  param(user: User) requires { host } from host.users entrypoint user.entrypoint;
+  family Systems requires { host: Host } at systems[host.name];
+  family Homes within Systems requires { user } when user.manageHome at homes[user.login];
+
+  contribute Systems {
+    options: {
+      accounts: Opt::new(AttrsOfSubmodules { modules: [Account] }),
+      homes: Opt::new(AttrsOfSubmodules {}),
+      devices: Opt::new(Strings {}),
+      logins: Opt::new(Strings {}),
+    },
+  }
+
+  contribute Systems params(user) {
+    logins: [user.login],
+  }
+
+  options: {
+    systems: Opt::new(AttrsOfSubmodules {}),
+    inventory: Opt::new(Value<List<Host>> {}),
+  },
+  config: {
+    inventory: [
+      Host { name: "desktop", users: [
+        User { login: "alice", manageHome: true, entrypoint: Desktop },
+        User { login: "bob", manageHome: true, entrypoint: Desktop },
+      ] },
+      Host { name: "server", users: [
+        User { login: "alice", manageHome: false, entrypoint: Login },
+        User { login: "service", manageHome: false, entrypoint: Desktop },
+      ] },
+    ],
+  },
+}
+Fleet

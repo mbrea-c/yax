@@ -594,6 +594,8 @@ enum TypeContext {
 
 #[derive(Default)]
 struct ModuleStatements {
+    rows: Vec<RowParam>,
+    routes: Vec<RowFamily>,
     families: Vec<Family>,
     contributions: Vec<(AttributeKey, Expr)>,
     imports: Vec<Expr>,
@@ -1154,13 +1156,37 @@ impl<'a> Parser<'a, '_> {
                 (self.mark)(span.start, NameRole::ModuleItemStart);
             }
             if let Some(stmts) = statements.as_deref_mut()
+                && self.cur().text == "param"
+                && self.tokens.get(self.i + 1).is_some_and(|t| t.text == "(")
+            {
+                stmts.rows.push(self.row_param()?);
+                continue;
+            }
+            if let Some(stmts) = statements.as_deref_mut()
                 && self
                     .tokens
                     .get(self.i + 1)
                     .is_some_and(|t| t.kind == Kind::Word)
             {
                 if self.cur().text == "family" {
-                    stmts.families.push(self.family()?);
+                    let offset = if self
+                        .tokens
+                        .get(self.i + 2)
+                        .is_some_and(|t| t.text == "within")
+                    {
+                        4
+                    } else {
+                        2
+                    };
+                    if self
+                        .tokens
+                        .get(self.i + offset)
+                        .is_some_and(|t| t.text == "requires")
+                    {
+                        stmts.routes.push(self.row_family()?);
+                    } else {
+                        stmts.families.push(self.family()?);
+                    }
                     continue;
                 }
                 if self.cur().text == "contribute" {
@@ -1230,6 +1256,14 @@ impl<'a> Parser<'a, '_> {
             while self.take(".") {
                 key.push(self.key()?);
             }
+            let computed = if !payload && self.cur().text == "[" {
+                self.expect_marked("[", NameRole::IndexStart)?;
+                let expr = self.expr()?;
+                self.expect("]")?;
+                Some(expr)
+            } else {
+                None
+            };
             if payload && (key.len() != 1 || key[0].name == "__tag") {
                 return Err(Error::at(
                     span,
@@ -1270,6 +1304,14 @@ impl<'a> Parser<'a, '_> {
                     form: Form::Var(name.clone()),
                 }
             };
+            let value = if let Some(index) = computed {
+                Expr {
+                    span: index.span.start..value.span.end,
+                    form: Form::KeyedField(Box::new(index), Box::new(value)),
+                }
+            } else {
+                value
+            };
             fields.push((key, value));
             self.field_separator()?;
         }
@@ -1300,6 +1342,92 @@ impl<'a> Parser<'a, '_> {
         self.expect(token)?;
         (self.mark)(start, role);
         Ok(())
+    }
+
+    fn requirements(&mut self) -> Result<Vec<Parameter>> {
+        self.expect_marked("requires", NameRole::FamilyKeyword)?;
+        self.expect_marked("{", NameRole::PatternDelimiter)?;
+        let mut names = BTreeSet::new();
+        let mut params = Vec::new();
+        while !self.take("}") {
+            let key = self.param_key(&mut names)?;
+            params.push(Parameter {
+                key,
+                annotation: self.param_annotation()?,
+            });
+            if !self.take(",") {
+                self.expect("}")?;
+                break;
+            }
+        }
+        Ok(params)
+    }
+
+    fn clause(&mut self, keyword: &str) -> Result<Option<Expr>> {
+        if self.cur().text != keyword {
+            return Ok(None);
+        }
+        self.expect_marked(keyword, NameRole::FamilyKeyword)?;
+        Ok(Some(self.expr()?))
+    }
+
+    fn row_param(&mut self) -> Result<RowParam> {
+        self.expect_marked("param", NameRole::FamilyKeyword)?;
+        self.expect("(")?;
+        let key = self.named_key(NameRole::Parameter)?;
+        self.expect(":")?;
+        let ty = self.annotation(TypeContext::Annotation)?;
+        self.expect(")")?;
+        let requires = if self.cur().text == "requires" {
+            self.requirements()?
+        } else {
+            Vec::new()
+        };
+        self.expect_marked("from", NameRole::FamilyKeyword)?;
+        let source = self.expr()?;
+        let entrypoint = self.clause("entrypoint")?;
+        self.expect_marked(";", NameRole::FamilyEnd)?;
+        Ok(RowParam {
+            key,
+            ty,
+            requires,
+            source,
+            entrypoint,
+        })
+    }
+
+    fn row_family(&mut self) -> Result<RowFamily> {
+        self.expect_marked("family", NameRole::FamilyKeyword)?;
+        let name = self.named_key(NameRole::Type)?;
+        let parent = if self.cur().text == "within" {
+            self.expect_marked("within", NameRole::FamilyKeyword)?;
+            Some(self.named_key(NameRole::Type)?)
+        } else {
+            None
+        };
+        let requires = self.requirements()?;
+        let condition = self.clause("when")?;
+        self.expect_marked("at", NameRole::FamilyKeyword)?;
+        let mut destination = vec![self.key()?];
+        while self.take(".") {
+            destination.push(self.key()?);
+        }
+        self.expect_marked("[", NameRole::IndexStart)?;
+        let key = self.expr()?;
+        self.expect("]")?;
+        let entrypoint = self.clause("entrypoint")?;
+        let evaluator = self.clause("using")?;
+        self.expect_marked(";", NameRole::FamilyEnd)?;
+        Ok(RowFamily {
+            name,
+            parent,
+            requires,
+            condition,
+            destination,
+            key,
+            entrypoint,
+            evaluator,
+        })
     }
 
     fn family(&mut self) -> Result<Family> {
@@ -1463,6 +1591,8 @@ impl<'a> Parser<'a, '_> {
             params,
             pattern,
             contract,
+            rows: statements.rows,
+            routes: statements.routes,
             families: statements.families,
             contributions: statements.contributions,
             imports: statements.imports,

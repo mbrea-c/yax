@@ -1260,7 +1260,7 @@ fn free_variables<'a>(expr: &'a Expr, names: &mut BTreeSet<(&'a str, Access<'a>)
             }
             names.extend(inner);
         }
-        ComputedSelect(a, b) | Call(a, b) | Binary(_, a, b) => {
+        KeyedField(a, b) | ComputedSelect(a, b) | Call(a, b) | Binary(_, a, b) => {
             free_variables(a, names);
             free_variables(b, names);
         }
@@ -2082,6 +2082,15 @@ impl<'a> Checker<'a> {
                 )?
             }
             Call(f, x) => self.evaluator_call(f, x, env, &e.span)?,
+            KeyedField(key, expr) => {
+                let index = self.expr(key, env)?;
+                expect(&Type::String, &index, &key.span)?;
+                let value = self.expr(expr, env)?;
+                (
+                    Type::Attrs(Box::new(value.ty)),
+                    format!("{{ ${{{}}} = {}; }}", index.nix, value.nix),
+                )
+            }
             ComputedSelect(base, key) => {
                 let base = self.expr(base, env)?;
                 let value = self.expr(key, env)?;

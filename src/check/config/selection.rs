@@ -11,6 +11,7 @@ pub(crate) enum Selection {
     Variable(String),
     Field(Box<Self>, String),
     Record(BTreeMap<String, Self>),
+    List(Vec<Self>),
     Choices(Vec<Self>),
 }
 
@@ -48,8 +49,19 @@ impl Selection {
         }
     }
 
+    // Keep a literal row intact: its entrypoint and child inventory belong
+    // together. Choices outside a list represent possible source lists.
+    pub(crate) fn list_rows(self) -> Vec<Self> {
+        match self {
+            Self::List(xs) => xs,
+            Self::Choices(xs) => xs.into_iter().flat_map(Self::list_rows).collect(),
+            _ => vec![Self::Unknown],
+        }
+    }
+
     pub(crate) fn items(self) -> Self {
         match self {
+            Self::List(items) => Self::choices(items),
             Self::Record(fields) => Self::choices(fields.into_values()),
             Self::Choices(xs) => Self::choices(xs.into_iter().map(Self::items)),
             _ => Self::Unknown,
@@ -86,6 +98,7 @@ impl Selection {
                     .map(|(k, v)| (k.clone(), v.substitute(env, imports)))
                     .collect(),
             ),
+            Self::List(xs) => Self::List(xs.iter().map(|x| x.substitute(env, imports)).collect()),
             Self::Choices(xs) => Self::choices(xs.iter().map(|x| x.substitute(env, imports))),
             value => value.clone(),
         }
@@ -155,6 +168,10 @@ impl Checker<'_> {
                     local.insert(k.name.clone(), v);
                 }
                 self.selection_in(body, &local)
+            }
+            Form::List(xs) => S::List(xs.iter().map(|x| self.selection_in(x, env)).collect()),
+            Form::Binary(BinaryOp::Append, left, right) => {
+                S::choices([self.selection_in(left, env), self.selection_in(right, env)])
             }
             Form::Cast(value, _) => self.selection_in(value, env),
             Form::Record(r) => S::choices(r.fields.iter().map(|(path, value)| {

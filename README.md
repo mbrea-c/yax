@@ -430,70 +430,62 @@ of Nix coercions and checks record fields inside lists of submodules.
 
 ### Parameterized module families
 
-A family gives each entry in a typed attribute set its own module evaluation.
-The [fleet package](examples/families/fleet.yax) declares one system per host.
-Inside each system it uses the host's accounts twice, once for NixOS account
-definitions and once for Home Manager configurations.
+The [fleet package](examples/families/fleet.yax) declares its inventory once.
+Each host supplies a list of users. The same login can appear on different
+hosts, and each user selects a module through its `entrypoint` field.
 
 ```yax
-family Homes within Systems
-  params(user: User)
-  for (login, user) in host.users
-  at "home-manager".users[login]
+param(host: Host)
+  from config.inventory;
+
+param(user: User)
+  requires { host }
+  from host.users
   entrypoint user.entrypoint;
+
+family Systems
+  requires { host }
+  at systems[host.hostName]
+  using args => inputs.nixpkgs.lib.nixosSystem({ modules: args.modules });
+
+family Homes within Systems
+  requires { user }
+  when user.manageHome
+  at "home-manager".users[user.login];
 ```
 
-The inventory key determines the destination. Each row supplies the family
-parameter and can point directly to a Yax module.
+A parameter source has type `List<T>`. Requirements bring their dependencies
+into scope, so the home uses the current host's users. The expression in
+brackets supplies a string key. Each key must be unique within its enclosing
+family instance.
+
+A parameter entrypoint routes its definitions with `contribute`. For example,
+this module creates a NixOS account for the user who selected it. It also
+enables Git in that user's home when the fleet creates one.
 
 ```yax
-struct User { userName: String, entrypoint: Module }
+module Personal {
+  contribute Systems params(user) {
+    users.users[user.login]: { isNormalUser: true },
+  }
 
-# In the host's users
-manuel: User { userName: "manuel", entrypoint: pkg::users::Manuel },
-guest: User { userName: "guest", entrypoint: pkg::users::Guest },
-```
-
-A contribution can use both the inventory row and Home Manager’s module
-arguments. Here `params(user)` binds the row, and the argument pattern requests
-`osConfig` from Home Manager.
-
-```yax
-contribute Homes({ osConfig, ... }) params(user) {
-  home.sessionVariables.FLEET_ACCOUNT: "${user.userName}@${osConfig.networking.hostName}",
+  contribute Homes { programs.git.enable: true }
 }
 ```
 
-`contribute Accounts` gets the module arguments for the NixOS account at
-`users.users[login]`. In `contribute Homes`, `config` is that user's Home
-Manager configuration, so `config.home.username` reads the effective login.
-Bind `lib` or `pkgs` in the same pattern for Home Manager's library or package
-set. Both families can request `params(host, user)`. The checker infers their
-types from the family declarations. A separately declared entrypoint or imported
-module spells out its requirements, for example `module Guest params(user: User)`.
-Each family that selects it must supply a compatible `user`. Family parameters
-stay in Yax scope and do not populate Nix’s `_module.args`.
-Names supplied through `home-manager.extraSpecialArgs` are available directly
-in `Homes` too.
+Two users selecting `Personal` get two accounts. A server login with
+`manageHome: false` still gets its account. A shared host contribution such as
+`contribute Systems { hardware.rtl-sdr.enable: true }` applies once to the
+host. Module arguments come from the destination. In
+`contribute Homes({ config, ... }) params(user)`, `config` is the Home Manager
+configuration and `user` is the inventory row.
 
-Manuel’s module imports Tyrian and Zathura. Zathura can read the Boolean that
-Tyrian declares. Guest’s module enables Git. A write to the Tyrian option in
-Guest’s module fails checking. A shared home contribution must typecheck for
-every selected entrypoint. Families without an entrypoint use their shared
-contributions for every row.
-
-A selected feature can also `contribute Systems`. Two users on one host can
-select the same named feature and its system contribution applies once on that
-host. Its home contribution still receives each selected user's own parameter.
-The checker follows module references through records, Yax imports and both
-branches of a conditional. A selector whose possible modules cannot be
-determined, such as one read from an opaque Nix value, produces a diagnostic.
-
-Declare the families and their parent relationships in the coordinating module.
-Contributions may live anywhere in its module import graph. The destination of
-an ordinary family must be an option declared as an attribute set of submodules.
-A family with `using` stores evaluator results at an attribute-set output.
-`Opt::new(Value<Attrs<Host>> {})` declares the inventory and its element type.
+Yax checks each contribution against the options available at its destination,
+including fields below a computed account name. It follows native module
+references through inventory lists, imports and conditionals. A selector whose
+possible modules cannot be determined produces a diagnostic. A family may also
+have its own `entrypoint` for a module whose ordinary settings apply directly
+at that destination.
 
 The example passes the module list to the pinned `nixpkgs.lib.nixosSystem`
 and imports the pinned Home Manager NixOS module in the system family. Removing

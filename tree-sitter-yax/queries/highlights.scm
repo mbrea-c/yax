@@ -13,7 +13,8 @@
 (module_reference (identifier) @type)
 (family_declaration name: (identifier) @type.definition)
 (family_contribution name: (identifier) @type)
-["family" "params" "within" "at" "entrypoint" "using" "contribute"] @keyword
+(row_parameter name: (identifier) @variable.parameter)
+["param" "requires" "when" "family" "params" "within" "at" "entrypoint" "using" "contribute"] @keyword
 ["module" "modules" "discover" "pub" "mod" "from" "let" "in" "as"] @keyword
 ["if" "then" "else" "match"] @keyword.conditional
 "import" @keyword.import

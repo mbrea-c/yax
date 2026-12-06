@@ -3,11 +3,9 @@ pub module pkg::features::Accounts({ inputs, ... }) {
     import modules [inputs.home-manager.nixosModules.home-manager];
   }
 
-  contribute Accounts params(user) {
-    name: user.userName,
-
-    isNormalUser: true,
-  }
-
   contribute Homes { home.stateVersion: "24.05" }
+}
+
+pub module pkg::features::Login {
+  contribute Systems params(user) { users.users[user.login]: { isNormalUser: true } }
 }
