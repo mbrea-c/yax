@@ -288,7 +288,7 @@ impl Schema {
             origin.display()
         )
     }
-    fn options(&self) -> String {
+    fn option_projection(&self) -> (String, String) {
         let mut levels = self
             .parents
             .iter()
@@ -300,29 +300,160 @@ impl Schema {
             self.evaluator,
             modules.join(" ")
         );
+        let mut child = "yaxParentOptions".to_owned();
         for (modules, path) in levels {
+            if child != "yaxParentOptions" {
+                options = format!("(let yaxParentOptions = {options}; in {child})");
+            }
             let path_keys = next
                 .unwrap()
                 .iter()
                 .map(|s| quote(s))
                 .collect::<Vec<_>>()
                 .join(" ");
-            options = format!(
-                "(let path = [ {path_keys} ]; root = optionRoot ({options}) [] (builtins.head path); container = (builtins.foldl' (o: k: o.${{k}}) root (builtins.tail path)).type; t = container.nestedTypes.elemType or container; in (t.substSubModules (t.getSubModules ++ [ {} ])).getSubOptions [])",
+            child = format!(
+                "(let path = [ {path_keys} ]; root = optionRoot yaxParentOptions [] (builtins.head path); container = (builtins.foldl' (o: k: o.${{k}}) root (builtins.tail path)).type; t = container.nestedTypes.elemType or container; in (t.substSubModules (t.getSubModules ++ [ {} ])).getSubOptions [])",
                 modules.join(" ")
             );
             next = path;
         }
-        options
+        (options, child)
+    }
+
+    fn options(&self) -> String {
+        let (parent, child) = self.option_projection();
+        format!("(let yaxParentOptions = {parent}; in {child})")
     }
 }
 
+struct Inspection {
+    demands: BTreeMap<OptionPath, Demand>,
+    declared: BTreeSet<String>,
+    arguments: BTreeSet<String>,
+    package_paths: BTreeSet<OptionPath>,
+    literals: Vec<Value>,
+}
+impl Inspection {
+    fn arguments(&self) -> Value {
+        serde_json::json!({"declared": self.declared, "arguments": self.arguments, "packagePaths": self.package_paths})
+    }
+}
+fn request_paths(demands: &BTreeMap<OptionPath, Demand>) -> impl Iterator<Item = Value> {
+    demands
+        .iter()
+        .map(|(path, demand)| serde_json::json!({"path":path,"demand":demand}))
+}
+
 impl Project<'_> {
-    pub(super) fn collect_foreign_schema(
+    pub(super) fn inspect_siblings(
+        &self,
+        siblings: &mut [(OptionPath, &mut Instance)],
+    ) -> Result<(), Diagnostic> {
+        // Siblings share the enclosing evaluation. Destination modules, type
+        // demands and literal predicates still belong to the individual member.
+        let mut groups = BTreeMap::<_, Vec<_>>::new();
+        for (i, (prefix, instance)) in siblings.iter_mut().enumerate() {
+            if let Some(request) = self.prepare_inspection(instance, prefix)? {
+                let schema = instance.schema.as_ref().unwrap();
+                let (parent, projection) = schema.option_projection();
+                let key = (schema.origin.clone(), parent, schema.config_values.clone());
+                groups
+                    .entry(key)
+                    .or_default()
+                    .push((i, projection, request));
+            }
+        }
+        for ((_, parent, _), group) in groups {
+            let mut ranges = Vec::new();
+            let mut literals = Vec::new();
+            let batch = if group.len() > 1 {
+                let mut projections: Vec<&str> = Vec::new();
+                let mut members = Vec::new();
+                for (member, (_, projection, request)) in group.iter().enumerate() {
+                    let mut args = request.arguments();
+                    args["projection"] = projections
+                        .iter()
+                        .position(|s| s == projection)
+                        .unwrap_or_else(|| {
+                            projections.push(projection);
+                            projections.len() - 1
+                        })
+                        .into();
+                    args["requests"] = request_paths(&request.demands).collect();
+                    let start = literals.len();
+                    for mut item in request.literals.iter().cloned() {
+                        item["member"] = member.into();
+                        literals.push(item);
+                    }
+                    ranges.push(start..literals.len());
+                    members.push(args);
+                }
+                let options = format!(
+                    "(let yaxParentOptions = {parent}; in [ {} ])",
+                    projections
+                        .iter()
+                        .map(|s| format!("({s})"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                );
+                let (i, _, first) = &group[0];
+                let (prefix, instance) = &siblings[*i];
+                let args = serde_json::json!({"members":members,"literals":literals});
+                // On a Nix error retry members separately for the exact source
+                // location. Successful batches keep the per-member diagnostics.
+                self.inspect_options(
+                    instance.schema.as_ref().unwrap(),
+                    prefix,
+                    &first.demands,
+                    args,
+                    &options,
+                )
+                .ok()
+            } else {
+                None
+            };
+
+            for (member, (i, _, request)) in group.into_iter().enumerate() {
+                let (prefix, instance) = &mut siblings[i];
+                let schema = instance.schema.as_ref().unwrap();
+                let result = if let Some(batch) = &batch {
+                    let span = &ranges[member];
+                    let invalid: Vec<_> = batch["invalid"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(|v| {
+                            let n = v.as_u64()? as usize;
+                            span.contains(&n).then(|| n - span.start)
+                        })
+                        .collect();
+                    serde_json::json!({"paths":batch["paths"][member],"packages":batch["packages"][member],"args":batch["args"][member],"invalid":invalid})
+                } else {
+                    let mut args = request.arguments();
+                    args["literals"] = serde_json::json!(request.literals);
+                    self.inspect_schema(schema, prefix, &request.demands, args)
+                        .map_err(|e| {
+                            self.diagnostic(
+                                &(schema.origin.clone(), 0),
+                                &(0..0),
+                                format!(
+                                    "cannot inspect option declarations for {}: {e}",
+                                    prefix.join(".")
+                                ),
+                            )
+                        })?
+                };
+                self.apply_inspection(instance, prefix, &request, &result)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare_inspection(
         &self,
         instance: &mut Instance,
         prefix: &[String],
-    ) -> Result<(), Diagnostic> {
+    ) -> Result<Option<Inspection>, Diagnostic> {
         let Some(schema) = instance.schema.as_mut() else {
             if instance.family && instance.open {
                 let (node, _) = &instance.modules[0];
@@ -332,7 +463,7 @@ impl Project<'_> {
                     "a closed family needs a schema for its foreign imports".into(),
                 ));
             }
-            return Ok(());
+            return Ok(None);
         };
         if prefix.is_empty() {
             let names = instance
@@ -350,7 +481,6 @@ impl Project<'_> {
                 schema.label = format!("{} ({})", names.join(", "), schema.label);
             }
         }
-        let origin = (schema.origin.clone(), 0);
         let mut requests = instance.reads.clone();
         let mut arguments = BTreeSet::new();
         for (node, args) in &instance.modules {
@@ -448,21 +578,30 @@ impl Project<'_> {
                 d.data = true;
             }
         }
-        let declared: BTreeSet<_> = instance.policies.keys().filter_map(|p| p.first()).collect();
+        let declared: BTreeSet<_> = instance
+            .policies
+            .keys()
+            .filter_map(|p| p.first())
+            .cloned()
+            .collect();
         instance.open = false;
         if requests.is_empty() && arguments.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let package_paths: BTreeSet<_> = instance
             .modules
             .iter()
             .flat_map(|(n, args)| {
                 let facts = &self.facts[n];
-                facts.package_paths.keys().filter(move |_| {
-                    args.as_ref()
-                        .and_then(|a| a.get("pkgs"))
-                        .is_none_or(|t| *t == Type::Dyn)
-                })
+                facts
+                    .package_paths
+                    .keys()
+                    .filter(move |_| {
+                        args.as_ref()
+                            .and_then(|a| a.get("pkgs"))
+                            .is_none_or(|t| *t == Type::Dyn)
+                    })
+                    .cloned()
             })
             .collect();
         if !package_paths.is_empty() {
@@ -480,34 +619,44 @@ impl Project<'_> {
             // overlays. Reading its default avoids merging or coercing pkgs.
             schema.modules.push("({ lib, pkgs, ... }: { options.__yaxPackageScope = lib.mkOption { type = lib.types.raw; default = { inherit pkgs; isPackage = lib.types.package.check; }; internal = true; }; })".into());
         }
-        let samples: Vec<_> = instance
+        let literals = instance
             .writes
             .iter()
-            .flat_map(|(node, w)| w.literals.iter().map(move |literal| (node, w, literal)))
+            .flat_map(|(_, w)| {
+                w.literals
+                    .iter()
+                    .map(|literal| serde_json::json!({"path": w.path, "literal": literal}))
+            })
             .collect();
-        let literals: Vec<_> = samples
-            .iter()
-            .map(|(_, w, literal)| serde_json::json!({"path": w.path, "literal": literal}))
-            .collect();
-        let query = serde_json::json!({"declared": declared, "literals": literals, "packagePaths": package_paths, "arguments": arguments});
-        let json = self
-            .inspect_schema(schema, prefix, &demands, query)
-            .map_err(|err| {
-                self.diagnostic(
-                    &origin,
-                    &(0..0),
-                    format!(
-                        "cannot inspect option declarations for {}: {err}",
-                        prefix.join(".")
-                    ),
-                )
-            })?;
+        Ok(Some(Inspection {
+            demands,
+            declared,
+            arguments,
+            package_paths,
+            literals,
+        }))
+    }
+
+    fn apply_inspection(
+        &self,
+        instance: &mut Instance,
+        prefix: &[String],
+        inspection: &Inspection,
+        json: &Value,
+    ) -> Result<(), Diagnostic> {
+        let origin = (instance.schema.as_ref().unwrap().origin.clone(), 0);
+        let demands = &inspection.demands;
         if let Some(index) = json["invalid"]
             .as_array()
             .and_then(|xs| xs.first())
             .and_then(Value::as_u64)
         {
-            let (node, w, literal) = samples[index as usize];
+            let (node, w, literal) = instance
+                .writes
+                .iter()
+                .flat_map(|(node, w)| w.literals.iter().map(move |l| (node, w, l)))
+                .nth(index as usize)
+                .unwrap();
             return Err(self.diagnostic(
                 node,
                 &literal.span,
@@ -559,7 +708,7 @@ impl Project<'_> {
             .map_err(|e| self.diagnostic(&origin, &(0..0), e.to_string()))?;
         for (_, scope) in &mut instance.modules {
             if let Some(scope) = scope {
-                if !package_paths.is_empty() {
+                if !inspection.package_paths.is_empty() {
                     scope.entry("pkgs".into()).or_insert(Type::Dyn);
                 }
                 for n in &supplied {
@@ -716,10 +865,18 @@ impl Project<'_> {
         requests: &BTreeMap<OptionPath, Demand>,
         mut args: Value,
     ) -> Result<Value, String> {
-        args["requests"] = requests
-            .iter()
-            .map(|(path, demand)| serde_json::json!({"path":path,"demand":demand}))
-            .collect();
+        args["requests"] = request_paths(requests).collect();
+        self.inspect_options(schema, prefix, requests, args, &schema.options())
+    }
+
+    fn inspect_options(
+        &self,
+        schema: &Schema,
+        prefix: &[String],
+        requests: &BTreeMap<OptionPath, Demand>,
+        args: Value,
+        options: &str,
+    ) -> Result<Value, String> {
         let ctx = &self.module_contexts[&schema.origin];
         let adapters = ctx.option_types.as_ref().map_or_else(
             || "{}".to_owned(),
@@ -731,10 +888,15 @@ impl Project<'_> {
             },
         );
         let inputs = scope_inputs("inputs", ctx);
-        let options = schema.options();
-        let body = |definitions: &str| {
+        let batched = args.get("members").is_some();
+        let driver = if batched {
+            include_str!("batch-options.nix")
+        } else {
+            "inspect: options: args: inspect (args // { inherit options; })"
+        };
+        let body = |options: &str, adapters: &str, definitions: &str| {
             format!(
-                "let optionRoot = ({}); allInputs = ({}) (builtins.fromJSON {}) (builtins.fromJSON {}); inputs = {inputs}; lib = inputs.nixpkgs.lib; yaxConfigValue = {definitions}; options = {options}; in args: ({}) (args // {{ inherit options optionRoot; adapters = {adapters}; }})",
+                "let optionRoot = ({}); allInputs = ({}) (builtins.fromJSON {}) (builtins.fromJSON {}); inputs = {inputs}; lib = inputs.nixpkgs.lib; yaxConfigValue = {definitions}; inspect = args: ({}) (args // {{ inherit optionRoot; adapters = {adapters}; }}); in ({driver}) inspect ({options})",
                 include_str!("option-root.nix"),
                 include_str!("locked-inputs.nix"),
                 quote(&ctx.nix_lock.to_string()),
@@ -746,7 +908,7 @@ impl Project<'_> {
             "i: builtins.elemAt [ {} ] i",
             schema.config_values.join(" ")
         );
-        let full = body(&values);
+        let full = body(options, &adapters, &values);
         let live = format!(
             "let yaxLocalPath = builtins.toPath; yaxLocalImport = p: import (yaxLocalPath p); in ({full}) (builtins.fromJSON {})",
             quote(&args.to_string())
@@ -754,31 +916,50 @@ impl Project<'_> {
         if let Some(v) = self.schema_cache.borrow_mut().get(&live) {
             return Ok(v);
         }
-        let action = if args.get("declared").is_some() {
+        let action = if batched || args.get("declared").is_some() {
             SchemaWork::Contracts
         } else {
             SchemaWork::WriteTypes
         };
         let progress = |action| {
             if let Some(report) = &self.schema_reporter {
-                report(schema.progress(action, ctx, prefix, requests, &args));
+                let mut message = schema.progress(action, ctx, prefix, requests, &args);
+                if let Some(members) = args["members"].as_array() {
+                    message.push_str(&format!(" ({} sibling module contexts)", members.len()));
+                }
+                report(message);
             }
         };
-        let cached = if let Some(cache) =
-            super::cache::Cache::new(&[&options, &adapters, &values], ctx)
+        let cached = if let Some(pure) =
+            super::cache::Capture::new(ctx, options, &adapters, &schema.config_values)
         {
+            if let Some(root) = self.source_root
+                && pure.sources.iter().any(|p| {
+                    !p.starts_with(root)
+                        && !ctx
+                            .package_roots
+                            .values()
+                            .any(|package| p.starts_with(package))
+                })
+            {
+                // The option entry itself includes these imports by content,
+                // but the whole-package fingerprint only covers its snapshots.
+                self.cacheable_preparation.set(false);
+            }
             // Keep the declarations and structure in the shared key. A cold
             // query observes the specific configuration RHSs that Nix forces.
-            let shape = body("yaxConfiguration");
+            let pure_body = |definitions: &str| body(&pure.options, &pure.adapters, definitions);
+            let shape = pure_body("yaxConfiguration");
+            let values = format!("i: builtins.elemAt [ {} ] i", pure.values.join(" "));
             let definitions =
                 format!("i: builtins.trace (\"yax-option-config \" + toString i) (({values}) i)");
             let query = SchemaQuery {
                 shape: &shape,
-                expression: &body(&definitions),
-                values: &schema.config_values,
+                expression: &pure_body(&definitions),
+                values: &pure.values,
                 args: &args,
             };
-            self.cached_schema(&cache, &query, action, &progress)?
+            self.cached_schema(&pure.cache, &query, action, &progress)?
         } else {
             None
         };
@@ -786,6 +967,7 @@ impl Project<'_> {
             Some(value) => value,
             None => {
                 progress(action);
+                self.cacheable_preparation.set(false);
                 self.eval_schema(&live, false)?.0
             }
         };

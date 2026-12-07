@@ -422,6 +422,17 @@ impl Graph {
         include_root: bool,
         unchecked: &mut BTreeSet<String>,
     ) -> Result<(BTreeMap<String, Context>, BTreeMap<String, Api>)> {
+        self.checked_contexts(buffers, include_root, |_, context| {
+            check_package(context, buffers, &mut Project::new(buffers), unchecked)
+        })
+    }
+
+    fn checked_contexts(
+        &self,
+        buffers: &Buffers,
+        include_root: bool,
+        mut check: impl FnMut(&str, &Context) -> Result<Api>,
+    ) -> Result<(BTreeMap<String, Context>, BTreeMap<String, Api>)> {
         let mut contexts: BTreeMap<String, Context> = BTreeMap::new();
         let mut apis: BTreeMap<String, Api> = BTreeMap::new();
         let nix_lock = std::sync::Arc::new(self.lock.nix.clone());
@@ -584,14 +595,13 @@ impl Graph {
             if !id.is_empty() || include_root {
                 apis.insert(
                     id.clone(),
-                    check_package(&context, buffers, &mut Project::new(buffers), unchecked)
-                        .map_err(|e| {
-                            if id.is_empty() {
-                                e
-                            } else {
-                                format!("input {id}: {e}")
-                            }
-                        })?,
+                    check(id, &context).map_err(|e| {
+                        if id.is_empty() {
+                            e
+                        } else {
+                            format!("input {id}: {e}")
+                        }
+                    })?,
                 );
             }
             contexts.insert(id.clone(), context);

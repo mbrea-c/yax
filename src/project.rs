@@ -101,6 +101,7 @@ pub struct Project<'a> {
     pub unchecked: BTreeSet<String>,
     selections: BTreeMap<PathBuf, crate::check::config::selection::Selection>,
     pub(crate) schema_cache: SchemaCache,
+    pub(crate) cacheable_preparation: std::cell::Cell<bool>,
     pub(crate) schema_reporter: Option<SchemaReporter>,
     pub(crate) cancelled: Option<Box<dyn Fn() -> bool + 'a>>,
     active: BTreeSet<PathBuf>,
@@ -124,6 +125,7 @@ impl<'a> Project<'a> {
             unchecked: BTreeSet::new(),
             selections: Default::default(),
             schema_cache: Default::default(),
+            cacheable_preparation: std::cell::Cell::new(true),
             cancelled: None,
             schema_reporter: None,
             active: BTreeSet::new(),
@@ -419,3 +421,36 @@ impl<'a> Project<'a> {
     }
 }
 mod evaluation;
+
+/// Inputs that affect the meaning and availability of a Nix evaluation.
+pub(crate) fn nix_environment(h: &mut blake3::Hasher) {
+    use std::os::unix::fs::MetadataExt;
+    // A Nix upgrade or a change of store can change evaluation semantics.
+    for name in [
+        "NIX_CONFIG",
+        "NIX_REMOTE",
+        "NIX_STORE_DIR",
+        "NIX_USER_CONF_FILES",
+    ] {
+        let value = std::env::var_os(name).unwrap_or_default();
+        h.update(&(value.len() as u64).to_le_bytes());
+        h.update(value.as_encoded_bytes());
+    }
+    if let Some(exe) = std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths).find_map(|p| {
+            fs::metadata(p.join("nix-instantiate"))
+                .ok()
+                .filter(|m| m.is_file())
+        })
+    }) {
+        for n in [
+            exe.dev(),
+            exe.ino(),
+            exe.size(),
+            exe.mtime() as u64,
+            exe.mtime_nsec() as u64,
+        ] {
+            h.update(&n.to_le_bytes());
+        }
+    }
+}

@@ -10,7 +10,7 @@ use std::{
     process::Command,
 };
 
-#[derive(Clone, Default, Deserialize)]
+#[derive(Clone, Default, serde::Serialize, Deserialize)]
 pub struct Manifest {
     #[serde(default)]
     pub package: Info,
@@ -19,14 +19,14 @@ pub struct Manifest {
     #[serde(default)]
     pub export: Export,
 }
-#[derive(Clone, Default, Deserialize)]
+#[derive(Clone, Default, serde::Serialize, Deserialize)]
 pub struct Info {
     pub name: Option<String>,
     pub version: Option<String>,
     #[serde(rename = "optionTypes")]
     pub option_types: Option<String>,
 }
-#[derive(Clone, Default, Deserialize)]
+#[derive(Clone, Default, serde::Serialize, Deserialize)]
 pub struct Export {
     #[serde(default)]
     pub flake: bool,

@@ -46,6 +46,14 @@ fn copy(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+struct Stage {
+    scratch: Scratch,
+    tree: PathBuf,
+    graph: Graph,
+    sources: BTreeMap<String, Vec<PathBuf>>,
+    origins: BTreeMap<String, PathBuf>,
+}
+
 struct Prepared {
     _scratch: Scratch,
     tree: PathBuf,
@@ -103,7 +111,7 @@ fn overrides(
     }
     Ok(())
 }
-fn stage(root: &Path, update: Option<&[String]>) -> Result<Prepared> {
+fn snapshot_package(root: &Path, update: Option<&[String]>) -> Result<Stage> {
     let buffers = Buffers::new();
     let mut graph = Graph::load(root, &buffers, update)?;
     let refresh = update.unwrap_or_default();
@@ -129,10 +137,18 @@ fn stage(root: &Path, update: Option<&[String]>) -> Result<Prepared> {
         }
     }
     let mut snapshots = BTreeMap::new();
-    for id in graph.order.iter().filter(|id| reachable.contains(*id)) {
+    let contracts = scratch.0.join("contracts");
+    fs::create_dir(&contracts).map_err(ioerr)?;
+    let mut roots = BTreeMap::new();
+    for id in &graph.order {
         let n = &graph.nodes[id];
         let dir = encoded(id);
-        let dest = vendor.join(&dir);
+        let dest = if reachable.contains(id) {
+            vendor.join(&dir)
+        } else {
+            contracts.join(&dir)
+        };
+        roots.insert(id.clone(), dest.clone());
         let sources = snapshot(&n.root, &dest, &scratch.0, true).map_err(ioerr)?;
         if graph
             .lock
@@ -148,6 +164,9 @@ fn stage(root: &Path, update: Option<&[String]>) -> Result<Prepared> {
             }
         }
         snapshots.insert(id.clone(), sources);
+        if !reachable.contains(id) {
+            continue;
+        }
         let me = if id.is_empty() {
             "external.self".into()
         } else {
@@ -177,6 +196,7 @@ fn stage(root: &Path, update: Option<&[String]>) -> Result<Prepared> {
             "  {dir} = (yaxOwnedImport ./yax-packages/{dir}/package.nix).outputs yaxPackageInputs.{owner};\n"
         ));
     }
+    let mut flake_roots = BTreeMap::new();
     for (id, n) in graph.nodes.iter().filter(|(id, _)| reachable.contains(*id)) {
         let Some(dep) = &n.flake else { continue };
         let key = format!("inputs.{}", quote(&fname(id)));
@@ -209,6 +229,7 @@ fn stage(root: &Path, update: Option<&[String]>) -> Result<Prepared> {
                         .join("flake.nix")
                         .is_file())
             {
+                flake_roots.insert(id.clone(), vendor.join(encoded(owner)).join(relative));
                 format!(
                     "path:./yax-packages/{}/{}",
                     encoded(owner),
@@ -216,6 +237,7 @@ fn stage(root: &Path, update: Option<&[String]>) -> Result<Prepared> {
                 )
             } else {
                 let dir = encoded(id);
+                flake_roots.insert(id.clone(), vendor.join(&dir));
                 snapshot(&from, &vendor.join(&dir), &scratch.0, false).map_err(ioerr)?;
                 format!("path:./yax-packages/{dir}")
             }
@@ -265,95 +287,154 @@ fn stage(root: &Path, update: Option<&[String]>) -> Result<Prepared> {
     if update.is_none() && root.join("yax.lock").exists() && existing_nix != graph.lock.nix {
         return Err("Nix flake inputs changed. Run yax lock to record their pins".into());
     }
-    // Evaluate option schemas against the revisions that will actually be exported.
-    // Lock discovery only needs the flake input declarations and the source trees.
-    let (contexts, apis) = graph.contexts(&buffers, true, &mut BTreeSet::new())?;
-    fs::write(tree.join("yax-interface.json"), json(&apis[""])?).map_err(ioerr)?;
-    let mut staged: std::collections::BTreeMap<String, std::sync::Arc<Context>> =
-        std::collections::BTreeMap::new();
-    for id in graph.order.iter().filter(|id| reachable.contains(*id)) {
-        let dest = vendor.join(encoded(id));
-        let n = &graph.nodes[id];
-        let sources = snapshots.remove(id).unwrap();
-        let mut project = Project::in_snapshot(&buffers, &dest);
-        project.context = contexts[id].clone();
-        project.context.root = Some(dest.clone());
-        for (owner, path) in &mut project.context.package_roots {
-            *path = vendor.join(encoded(owner));
+    // Resolve contracts and compile against exactly the sources being released.
+    // Overridden native providers are checked too, but only their interfaces
+    // are needed. Their sources live outside the exported tree.
+    let mut origins = BTreeMap::new();
+    for (id, dest) in roots {
+        let node = graph.nodes.get_mut(&id).unwrap();
+        let original = std::mem::replace(&mut node.root, dest);
+        if let Some(adapter) = &mut node.package.as_mut().unwrap().package.option_types
+            && let Ok(relative) = Path::new(adapter).strip_prefix(&original)
+        {
+            *adapter = relative.to_string_lossy().into_owned();
         }
-        for (child, provider) in &mut project.context.providers {
-            *provider = staged[child].clone();
-        }
-        for (name, child) in &n.edges {
-            if let Some(root) = project.context.package_roots.get(child) {
-                project
-                    .context
-                    .input_roots
-                    .insert(name.clone(), root.clone());
-            }
-        }
-        project.context.index(&buffers).map_err(|e| e.message)?;
-        staged.insert(id.clone(), std::sync::Arc::new(project.context.clone()));
-        let staged_api = check_package(&staged[id], &buffers, &mut project, &mut BTreeSet::new())?;
-        if staged_api != apis[id] {
-            return Err(format!(
-                "public interface of {} changed during preparation",
-                n.root.display()
-            ));
-        }
-        for source in sources {
-            if modules::package_root(&source) == Some(dest.as_path()) {
-                project
-                    .load(&source, &source.with_extension("nix"))
-                    .map_err(|d| {
-                        d.render()
-                            .replace(&*dest.to_string_lossy(), &n.root.to_string_lossy())
-                    })?;
-            }
-        }
-        crate::write_artifacts(&project, false)?;
+        origins.insert(id, original);
     }
-    for (alias, local) in &mut graph.lock.locals {
-        if local.nar_hash.is_empty() {
-            let temp = scratch.0.join(format!("contract-{}", encoded(alias)));
-            snapshot(
-                &graph.nodes[&graph.aliases[alias]].root,
-                &temp,
-                &scratch.0,
-                true,
-            )
-            .map_err(ioerr)?;
-            local.nar_hash = cmd(nix().args(["hash", "path"]).arg(temp))?;
+    for node in graph.nodes.values_mut() {
+        if let Some(trusted) = node.flake.as_mut().and_then(|dep| dep.trusted.as_mut())
+            && let Ok(relative) = Path::new(trusted).strip_prefix(&node.root)
+        {
+            *trusted = relative.to_string_lossy().into_owned();
         }
     }
-    let publish = graph.nodes[""].package.as_ref().unwrap().export.flake;
-    Ok(Prepared {
-        _scratch: scratch,
+    for (id, dest) in flake_roots {
+        let node = graph.nodes.get_mut(&id).unwrap();
+        node.root = dest;
+        node.flake.as_mut().unwrap().path = Some(".".into());
+    }
+    Ok(Stage {
+        scratch,
         tree,
-        lock: graph.lock,
-        publish,
+        graph,
+        sources: snapshots,
+        origins,
     })
+}
+
+impl Stage {
+    fn compile(self) -> Result<(Prepared, bool)> {
+        let Self {
+            scratch,
+            tree,
+            graph,
+            sources,
+            origins,
+        } = self;
+        let buffers = Buffers::new();
+        let mut reusable = true;
+        let (_, apis) = graph
+            .checked_contexts(&buffers, true, |id, context| {
+                let root = &graph.nodes[id].root;
+                let mut project = Project::in_snapshot(&buffers, root);
+                let api = check_package(context, &buffers, &mut project, &mut BTreeSet::new())?;
+                if root.starts_with(&tree) {
+                    for path in &sources[id] {
+                        if modules::package_root(path) == Some(root.as_path()) {
+                            project
+                                .load(path, &path.with_extension("nix"))
+                                .map_err(|d| d.render())?;
+                        }
+                    }
+                    crate::write_artifacts(&project, false)?;
+                }
+                reusable &= project.cacheable_preparation.get();
+                Ok(api)
+            })
+            .map_err(|mut error| {
+                for (id, original) in &origins {
+                    error = error.replace(
+                        graph.nodes[id].root.to_string_lossy().as_ref(),
+                        &original.to_string_lossy(),
+                    );
+                }
+                error
+            })?;
+        fs::write(tree.join("yax-interface.json"), json(&apis[""])?).map_err(ioerr)?;
+        let publish = graph.nodes[""].package.as_ref().unwrap().export.flake;
+        Ok((
+            Prepared {
+                _scratch: scratch,
+                tree,
+                lock: graph.lock,
+                publish,
+            },
+            reusable,
+        ))
+    }
+
+    fn cache_key(&self) -> Result<String> {
+        let mut h = blake3::Hasher::new();
+        crate::project::nix_environment(&mut h);
+        for hash in [
+            cmd(nix().args(["hash", "path"]).arg(&self.tree))?,
+            cmd(nix()
+                .args(["hash", "path"])
+                .arg(self.scratch.0.join("contracts")))?,
+            cmd(nix()
+                .args(["hash", "file"])
+                .arg(std::env::current_exe().map_err(ioerr)?))?,
+        ] {
+            h.update(hash.as_bytes());
+        }
+        // Manifest expressions can compute metadata, including trusted input
+        // declarations. Include the resolved values even on a source-tree hit.
+        for id in &self.graph.order {
+            let node = &self.graph.nodes[id];
+            h.update(json(&(id, &node.package, &node.edges, &node.originals))?.as_bytes());
+        }
+        Ok(h.finalize().to_hex().to_string())
+    }
 }
 
 pub fn update(root: &Path, refresh: &[String]) -> Result<()> {
     let root = absolute(root);
     let directory = File::open(&root).map_err(ioerr)?;
     directory.lock().map_err(ioerr)?;
-    let prepared = stage(&root, Some(refresh))?;
+    let (prepared, _) = snapshot_package(&root, Some(refresh))?.compile()?;
     crate::replace(&root.join("yax.lock"), &json(&prepared.lock)?).map_err(ioerr)
 }
 pub fn reference(root: &Path) -> Result<String> {
-    let prepared = stage(&absolute(root), None)?;
-    let path = cmd(nix()
-        .args(["store", "add-path", "--name", "source"])
-        .arg(&prepared.tree))?;
+    let stage = snapshot_package(&absolute(root), None)?;
     let cache = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".cache")))
         .ok_or("missing cache directory")?
         .join("yax/packages");
     fs::create_dir_all(&cache).map_err(ioerr)?;
-    let link = cache.join(Path::new(&path).file_name().ok_or("invalid store path")?);
+    let key = stage.cache_key()?;
+    let entry = cache.join(&key);
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(cache.join(format!("{key}.lock")))
+        .map_err(ioerr)?;
+    lock.lock().map_err(ioerr)?;
+    if let Ok(target) = fs::read_link(&entry)
+        && cmd(nix().arg("path-info").arg(&target)).is_ok()
+    {
+        return Ok(format!("path:{}", target.display()));
+    }
+    let (prepared, reusable) = stage.compile()?;
+    let path = cmd(nix()
+        .args(["store", "add-path", "--name", "source"])
+        .arg(&prepared.tree))?;
+    let link = if reusable {
+        entry
+    } else {
+        cache.join(Path::new(&path).file_name().ok_or("invalid store path")?)
+    };
     cmd(Command::new("nix-store")
         .arg("--add-root")
         .arg(link)
@@ -364,7 +445,7 @@ pub fn reference(root: &Path) -> Result<String> {
 pub fn publish(root: &Path, dest: &Path, verify: bool, explicit: bool) -> Result<()> {
     let root = absolute(root);
     let dest = absolute(dest);
-    let prepared = stage(&root, None)?;
+    let (prepared, _) = snapshot_package(&root, None)?.compile()?;
     if !verify {
         fs::create_dir_all(&dest).map_err(ioerr)?;
     }

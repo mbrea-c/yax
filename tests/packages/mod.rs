@@ -1,3 +1,4 @@
+mod preparation;
 use crate::support::{Workspace, fails, ok, run};
 use serde_json::{Value, json};
 use std::{fs, path::Path};

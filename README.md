@@ -508,7 +508,9 @@ The key covers the locked inputs, module composition, evaluator arguments,
 requested option shapes, and contents of supported local Nix imports, including
 their transitive imports. The checker tests whether a contract depends on
 configuration values and includes them in its key when needed. It caches
-literal predicate results separately. A store garbage collection can reclaim
+literal predicate results separately. Sibling submodules that share a parent evaluator
+can be inspected together while keeping their own option types and predicates.
+A store garbage collection can reclaim
 a contract. The next check recreates it. Evaluators that need live files or
 environment variables use the ordinary Nix query. Foreign modules must expose a uniform schema for a family.
 Unsupported foreign option types and reads through an unknown `apply` cannot
@@ -695,7 +697,13 @@ yax export -o release
 ```
 
 `flake-ref` prepares the tree outside the checkout, adds it to the Nix store
-and prints a reference for Nix commands. A release directory contains
+and prints a reference for Nix commands. Yax checks the snapshot once and emits
+both the Nix files and their public interface from it. An unchanged package
+reuses its prepared store path. The cache accounts for the compiler, lockfile,
+local dependencies, and dirty or untracked source files. A package whose option
+checks depend on live files or the environment is checked again on each run.
+
+A release directory contains
 `flake.nix`, Nix's lockfile when there are flake inputs, compiled packages and
 their assets, and `yax-interface.json`. The flake also exposes that interface as
 `yaxTypeSignatures`. Publish the directory as a flake tarball or Git tree for

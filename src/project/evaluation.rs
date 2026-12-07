@@ -124,7 +124,7 @@ impl Project<'_> {
             ..Default::default()
         };
         instance.modules.push((root.clone(), None));
-        self.collect_instance(&mut instance, &[], &mut BTreeSet::new())?;
+        self.collect_instances(vec![(Vec::new(), &mut instance)], &mut BTreeSet::new())?;
         self.check_instance(
             &mut instance,
             &[],
@@ -160,12 +160,29 @@ impl Project<'_> {
         Ok(())
     }
 
-    fn collect_instance(
+    fn collect_instances(
+        &self,
+        mut siblings: Vec<(OptionPath, &mut Instance)>,
+        ancestors: &mut BTreeSet<Node>,
+    ) -> Result<(), Diagnostic> {
+        let mut members = Vec::with_capacity(siblings.len());
+        for (prefix, instance) in &mut siblings {
+            members.push(self.collect_members(instance, prefix, ancestors)?);
+            self.bind_family_entrypoints(instance)?;
+        }
+        self.inspect_siblings(&mut siblings)?;
+        for ((prefix, instance), included) in siblings.into_iter().zip(members) {
+            self.collect_children(instance, &prefix, ancestors, included)?;
+        }
+        Ok(())
+    }
+
+    fn collect_members(
         &self,
         instance: &mut Instance,
         prefix: &[String],
-        ancestors: &mut BTreeSet<Node>,
-    ) -> Result<(), Diagnostic> {
+        ancestors: &BTreeSet<Node>,
+    ) -> Result<BTreeSet<Node>, Diagnostic> {
         let mut pending = std::mem::take(&mut instance.modules);
         let mut included = BTreeSet::new();
         let mut names = BTreeMap::new();
@@ -346,7 +363,17 @@ impl Project<'_> {
                 .iter()
                 .flat_map(|(n, _)| self.facts[n].reads.iter().cloned()),
         );
-        self.collect_families(instance, prefix)?;
+        Ok(included)
+    }
+
+    fn collect_children(
+        &self,
+        instance: &mut Instance,
+        prefix: &[String],
+        ancestors: &mut BTreeSet<Node>,
+        included: BTreeSet<Node>,
+    ) -> Result<(), Diagnostic> {
+        self.expand_families(instance, prefix)?;
         if let Some(ty) = &instance.freeform {
             let declared: BTreeSet<_> = instance
                 .policies
@@ -480,19 +507,21 @@ impl Project<'_> {
             }
         }
         ancestors.extend(included.iter().cloned());
+        let mut siblings = Vec::new();
         for (key, child) in instance
             .children
             .iter_mut()
             .chain(instance.overlaps.iter_mut().map(|(k, v)| (&*k, v)))
         {
             let dest: Vec<_> = prefix.iter().chain(key).cloned().collect();
-            self.collect_instance(child, &dest, ancestors)?;
+            siblings.push((dest, child));
         }
         for ((path, name), child) in &mut instance.templates {
             let mut dest: Vec<_> = prefix.iter().chain(path).cloned().collect();
             dest.push(format!("<{name}>"));
-            self.collect_instance(child, &dest, ancestors)?;
+            siblings.push((dest, child));
         }
+        self.collect_instances(siblings, ancestors)?;
         for n in included {
             ancestors.remove(&n);
         }

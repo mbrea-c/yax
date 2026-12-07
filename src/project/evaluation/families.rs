@@ -582,10 +582,9 @@ impl Project<'_> {
         links
     }
 
-    pub(super) fn collect_families(
+    pub(super) fn bind_family_entrypoints(
         &self,
         instance: &mut Instance,
-        prefix: &[String],
     ) -> Result<(), Diagnostic> {
         let roots = self.resolve_families(instance, &mut |_, _, _| {})?;
         // Row entrypoints run in the evaluator declaring the inventory. Their
@@ -610,7 +609,14 @@ impl Project<'_> {
             }
         }
         instance.families.extend(roots);
-        self.collect_foreign_schema(instance, prefix)?;
+        Ok(())
+    }
+
+    pub(super) fn expand_families(
+        &self,
+        instance: &mut Instance,
+        prefix: &[String],
+    ) -> Result<(), Diagnostic> {
         let mut destinations = BTreeSet::new();
         for f in std::mem::take(&mut instance.families) {
             let d = &f.decl;

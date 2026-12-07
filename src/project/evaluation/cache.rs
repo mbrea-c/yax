@@ -2,12 +2,11 @@
 //! captured by content, including their static imports. Live/impure evaluators
 //! continue through the ordinary checker and are never published as pure results.
 use super::*;
-use crate::check::quote;
 use rnix::SyntaxKind::{
     NODE_APPLY, NODE_ATTRPATH, NODE_IDENT, NODE_PATH, NODE_SELECT, NODE_STRING,
 };
 use serde_json::Value;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
 pub(super) struct Cache {
     dir: PathBuf,
@@ -126,8 +125,69 @@ impl Imports {
     }
 }
 
-impl Cache {
-    pub fn new(expressions: &[&str], ctx: &crate::modules::Context) -> Option<Self> {
+pub(super) struct Capture {
+    pub cache: Cache,
+    pub options: String,
+    pub adapters: String,
+    pub values: Vec<String>,
+    pub sources: Vec<PathBuf>,
+}
+
+impl Imports {
+    // Rewrite only generated lookup operands. String literals in user code
+    // can contain the same spelling and must retain their value.
+    fn capture(&mut self, expr: &str) -> Option<String> {
+        if !expr.contains("yaxLocalImport") && !expr.contains("yaxLocalPath") {
+            return Some(expr.into());
+        }
+        let parsed = rnix::Root::parse(expr);
+        if !parsed.errors().is_empty() {
+            return None;
+        }
+        let mut result = String::new();
+        let mut end = 0;
+        for node in parsed
+            .syntax()
+            .descendants()
+            .filter(|n| n.kind() == NODE_APPLY)
+        {
+            let mut children = node.children();
+            let fun = children.next()?;
+            if fun.kind() != NODE_IDENT {
+                continue;
+            }
+            let name = fun.text().to_string();
+            if !matches!(name.as_str(), "yaxLocalImport" | "yaxLocalPath") {
+                continue;
+            }
+            let arg = children.next()?;
+            if arg.kind() != NODE_STRING {
+                return None;
+            }
+            let range = arg.text_range();
+            result.push_str(&expr[end..usize::from(range.start())]);
+            if name == "yaxLocalImport" {
+                let path: String =
+                    serde_json::from_str(&arg.text().to_string().replace("\\${", "${")).ok()?;
+                result.push_str(&self.file(Path::new(&path))?.to_string());
+            } else {
+                // The pure evaluator aborts on *any* forced local path.
+                result.push_str("null");
+            }
+            end = usize::from(range.end());
+        }
+        result.push_str(&expr[end..]);
+        Some(result)
+    }
+}
+
+impl Capture {
+    pub fn new(
+        ctx: &crate::modules::Context,
+        options: &str,
+        adapters: &str,
+        values: &[String],
+    ) -> Option<Self> {
         // A local flake input may have changed since it was locked. The live
         // fetcher must still check its narHash before we reuse its answers.
         if ctx.nix_lock["nodes"].as_object().is_some_and(|nodes| {
@@ -144,83 +204,34 @@ impl Cache {
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?
             .join("yax/option-contracts/v1");
         let mut imports = Imports::default();
-        let mut paths = BTreeMap::new();
-        // Large fleets have thousands of ordinary config values but often a
-        // single local adapter. Only parse fragments that actually mention an import.
-        for &expr in expressions
+        let options = imports.capture(options)?;
+        let adapters = imports.capture(adapters)?;
+        let values = values
             .iter()
-            .filter(|expr| expr.contains("yaxLocalImport"))
-        {
-            let parsed = rnix::Root::parse(expr);
-            if !parsed.errors().is_empty() {
-                return None;
-            }
-            for node in parsed
-                .syntax()
-                .descendants()
-                .filter(|n| n.kind() == NODE_APPLY)
-            {
-                let mut children = node.children();
-                let fun = children.next()?;
-                if fun.kind() != NODE_IDENT {
-                    continue;
-                }
-                let fun = fun.text().to_string();
-                if fun != "yaxLocalImport" {
-                    continue;
-                }
-                let arg = children.next()?;
-                if arg.kind() != NODE_STRING {
-                    return None;
-                }
-                let path: String =
-                    serde_json::from_str(&arg.text().to_string().replace("\\${", "${")).ok()?;
-                let id = imports.file(Path::new(&path))?;
-                paths.insert(path, id);
-            }
-        }
-        let names = paths
-            .iter()
-            .map(|(p, id)| format!("{} = __yaxSchemaSource{id};", quote(p)))
+            .map(|v| imports.capture(v))
+            .collect::<Option<_>>()?;
+        let ids = (0..imports.bindings.len())
+            .map(|id| format!("__yaxSchemaSource{id}"))
             .collect::<Vec<_>>()
             .join(" ");
         let importer = format!(
-            "(let {} in p: ({{ {names} }}).${{p}})",
+            "(let {} in builtins.elemAt [ {ids} ])",
             imports.bindings.join(" ")
         );
-        Some(Self { dir, importer })
+        Some(Self {
+            sources: imports.files.into_keys().collect(),
+            cache: Cache { dir, importer },
+            options,
+            adapters,
+            values,
+        })
     }
+}
 
+impl Cache {
     pub fn key(&self, context: &str, args: &Value) -> String {
         let mut h = blake3::Hasher::new();
-        // A Nix upgrade or a change of store can change evaluation semantics.
-        for name in [
-            "NIX_CONFIG",
-            "NIX_REMOTE",
-            "NIX_STORE_DIR",
-            "NIX_USER_CONF_FILES",
-        ] {
-            let value = std::env::var_os(name).unwrap_or_default();
-            h.update(&(value.len() as u64).to_le_bytes());
-            h.update(value.as_encoded_bytes());
-        }
-        if let Some(exe) = std::env::var_os("PATH").and_then(|paths| {
-            std::env::split_paths(&paths).find_map(|p| {
-                fs::metadata(p.join("nix-instantiate"))
-                    .ok()
-                    .filter(|m| m.is_file())
-            })
-        }) {
-            for n in [
-                exe.dev(),
-                exe.ino(),
-                exe.size(),
-                exe.mtime() as u64,
-                exe.mtime_nsec() as u64,
-            ] {
-                h.update(&n.to_le_bytes());
-            }
-        }
+        crate::project::nix_environment(&mut h);
         for part in [&self.importer, context, &args.to_string()] {
             h.update(&(part.len() as u64).to_le_bytes());
             h.update(part.as_bytes());
