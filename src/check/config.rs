@@ -535,9 +535,14 @@ impl Checker<'_> {
             freeform = format!("freeformType = {}; ", raw.nix);
         }
         let mut options = match &m.options {
-            Some(expr) => {
-                self.module_options(expr, &local, &mut facts, &[], &format!("{whole}.lib"))?
-            }
+            Some(expr) => self.module_options(
+                expr,
+                &local,
+                &mut facts,
+                &[],
+                &format!("{whole}.lib"),
+                &mut Vec::new(),
+            )?,
             None => "{}".into(),
         };
         // Lower config once with ordinary lexical scope. The module system owns merge and evaluation.
@@ -646,17 +651,20 @@ impl Checker<'_> {
         }
         Ok((module_value_type(self.context, self.path, start, name), nix))
     }
-    fn module_options(
+    fn module_options<'a>(
         &mut self,
-        expr: &Expr,
+        expr: &'a Expr,
         env: &Types,
         facts: &mut Facts,
         prefix: &[String],
         lib: &str,
+        scopes: &mut Vec<&'a [(AttributeKey, Expr)]>,
     ) -> Result<String> {
         if let Form::Let(bindings, body) = &expr.form {
             let (local, head) = self.let_bindings(bindings, env)?;
-            let declaration = self.module_options(body, &local, facts, prefix, lib)?;
+            scopes.push(bindings);
+            let declaration = self.module_options(body, &local, facts, prefix, lib, scopes)?;
+            scopes.pop();
             return Ok(format!("{head}in {declaration})"));
         }
         if let Some((ty, nix)) = self.value_option(expr, lib)? {
@@ -762,7 +770,7 @@ impl Checker<'_> {
             for (keys, value) in &record.fields {
                 let mut path = prefix.to_vec();
                 path.extend(keys.iter().map(|k| k.name.clone()));
-                let value = self.module_options(value, env, facts, &path, lib)?;
+                let value = self.module_options(value, env, facts, &path, lib, scopes)?;
                 let key = keys
                     .iter()
                     .map(|k| quote(&k.name))
@@ -782,6 +790,8 @@ impl Checker<'_> {
                 format!("expected an option declaration, found {}", value.ty),
             ));
         }
+        let scoped = families::option_expression(expr, scopes);
+        let expr = scoped.as_ref();
         if facts.requested.contains("lib")
             && let Some(ty) = families::declared_type(expr, &facts.requested)
         {

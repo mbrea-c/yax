@@ -839,7 +839,7 @@ fn checked_evaluators_inspect_selected_packages_refinements_and_nested_unions() 
         dict = t: { name = "attrsOf"; nestedTypes.elemType = t; check = builtins.isAttrs; };
         list = t: { name = "listOf"; nestedTypes.elemType = t; check = builtins.isList; };
         package = { name = "package"; check = v: (v.type or "") == "derivation"; };
-        lib = { mkOption = o: o // { _type = "option"; }; types = { inherit package; raw.name = "raw"; }; };
+        lib = { mkOption = o: o // { _type = "option"; }; types = { inherit package str; raw.name = "raw"; }; };
         extra = builtins.foldl' (a: m: a // ((m { inherit lib pkgs; }).options or {})) {} modules;
       in assert platform == "test"; { options = extra // {
         enabled = option bool; packages = option (list package);
@@ -899,6 +899,17 @@ fn checked_evaluators_inspect_selected_packages_refinements_and_nested_unions() 
     }
     w.write("root.yax", src);
     ok(w.cli(&["check", "root.yax"]));
+    let lexical = r#"module Editor({ lib, ... }) {
+        options: let wrap = t => lib.mkOption({ type: t }); in {
+            font: let face = wrap; in face(lib.types.str),
+        },
+        config: { font: "mono" },
+    }
+    evalModulesWith(import ./editor.nix, { modules: [Editor], platform: "test" })"#;
+    w.write("root.yax", lexical);
+    ok(w.cli(&["check", "root.yax"]));
+    w.write("root.yax", &lexical.replace(r#"font: "mono""#, "font: 42"));
+    fails(w.cli(&["check", "root.yax"]), "font expects str");
     w.write(
         "root.yax",
         &src.replace(

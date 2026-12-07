@@ -658,6 +658,43 @@ impl Checker<'_> {
     }
 }
 
+/// Reconstruct the lexical expression the schema evaluator will inspect. Only
+/// carry bindings used by this option, including their transitive dependencies:
+/// sibling policies may contain Yax-only expressions the Nix inspector cannot render.
+pub(super) fn option_expression<'a>(
+    leaf: &'a Expr,
+    scopes: &[&[(AttributeKey, Expr)]],
+) -> std::borrow::Cow<'a, Expr> {
+    let mut expr = std::borrow::Cow::Borrowed(leaf);
+    for bindings in scopes.iter().rev() {
+        let mut free = BTreeSet::new();
+        free_variables(&expr, &mut free);
+        let mut pending: Vec<_> = free.into_iter().map(|(name, _)| name).collect();
+        let mut used = BTreeSet::new();
+        while let Some(name) = pending.pop() {
+            if let Some((key, value)) = bindings.iter().find(|(k, _)| k.name == name)
+                && used.insert(key.name.as_str())
+            {
+                let mut deps = BTreeSet::new();
+                free_variables(value, &mut deps);
+                pending.extend(deps.into_iter().map(|(name, _)| name));
+            }
+        }
+        if !used.is_empty() {
+            let defs = bindings
+                .iter()
+                .filter(|(k, _)| used.contains(k.name.as_str()))
+                .cloned()
+                .collect();
+            expr = std::borrow::Cow::Owned(Expr {
+                span: leaf.span.clone(),
+                form: Form::Let(defs, Box::new(expr.into_owned())),
+            });
+        }
+    }
+    expr
+}
+
 pub(super) fn declared_type(expr: &Expr, args: &BTreeSet<String>) -> Option<Type> {
     let Form::Call(f, arg) = &expr.form else {
         return None;

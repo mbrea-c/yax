@@ -54,8 +54,8 @@ function.
 
 ```text
 interface Options {
-  enabled: Bool,
-  port: Int,
+  enabled: bool,
+  port: int,
 }
 
 options: dyn Options => {
@@ -241,15 +241,15 @@ contracts. An ordinary record can satisfy an interface by its shape.
 
 ```text
 interface HasPort {
-  port: Int,
+  port: int,
 }
 
 interface PortRange extends HasPort {
-  portAt(self, offset: Int): Int = self.port + offset,
+  portAt(self, offset: int): int = self.port + offset,
 }
 
 interface Named {
-  name: String,
+  name: str,
 }
 
 interface Service extends Named, PortRange {}
