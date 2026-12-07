@@ -1,17 +1,17 @@
-pub recursive mod machines;
+pub recursive namespace machines;
 import type { Policy } from input::policy::contracts;
 import type { Settings } from pkg::types;
 
 pub module tools::pkg::Editor {}
 
-struct Color { red: Int }
+struct Color { red: int }
 
 impl Color {
-  channel(self): Int = self.red
+  channel(self): int = self.red
 }
 
 pub module pkg::fleet::Fleet({ config, ... }) {
-  import modules [
+  include [
     pkg::hosts::nixframe::Inventory,
     pkg::hosts::minikit::Inventory,
     pkg::hosts::gitslayer::Inventory,
@@ -19,16 +19,16 @@ pub module pkg::fleet::Fleet({ config, ... }) {
     input::policy::features::Base,
   ];
 
-  import modules from pkg::machines::network;
+  include from pkg::machines::network;
 
-  param(host: String) from config.inventory;
+  param(host: str) from config.inventory;
 
-  family Systems requires { host } at systems[host];
+  family Systems requires { host } { path: systems[host] }
 
-  family Homes within Systems requires { host } at homes[host];
+  family Homes in Systems requires { host } { path: homes[host] }
 
-  contribute Homes params(host) {
-    label: host,
+  to Homes {
+    label: "shared",
     self: "field",
     pkg: "field",
   }

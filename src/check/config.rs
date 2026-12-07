@@ -1,6 +1,8 @@
 use super::*;
 
 mod families;
+mod policies;
+pub(super) use policies::policy_signature;
 mod rows;
 pub(crate) mod selection;
 use crate::modules::source_path;
@@ -153,6 +155,7 @@ pub(crate) struct Facts {
     pub contributions: Vec<(AttributeKey, Node)>,
     pub contribution_captures: BTreeMap<Node, BTreeSet<String>>,
     pub typed_options: BTreeMap<OptionPath, Type>,
+    pub policy_writes: BTreeMap<OptionPath, (String, Type)>,
     pub foreign: Vec<(Span, Option<String>)>,
     pub static_config: Vec<(OptionPath, String)>,
     pub schema_options: BTreeMap<OptionPath, String>,
@@ -264,8 +267,11 @@ impl Checker<'_> {
             self.module_sources.insert(target.to_owned());
         }
         format!(
-            "(import {}).{}",
-            nix_path(self.out_dir, &dest.with_extension("yax-modules.nix")),
+            "{}.{}",
+            self.context.import_yax(&nix_path(
+                self.out_dir,
+                &dest.with_extension("yax-modules.nix")
+            )),
             quote(name)
         )
     }
@@ -486,10 +492,9 @@ impl Checker<'_> {
                 ));
             }
             if target.is_none() {
-                facts.foreign.push((
-                    expr.span.clone(),
-                    families::schema_expression(expr, self.path),
-                ));
+                facts
+                    .foreign
+                    .push((expr.span.clone(), self.schema_expression(expr, &local)));
             }
             imports.push(format!(
                 "{{ native = {}; value = {}; }}",
@@ -555,6 +560,7 @@ impl Checker<'_> {
             self.path,
             &mut Vec::new(),
             &mut facts.static_config,
+            families::SchemaInputs::new(self.context, &local),
         );
         let mut config = config.nix;
         let mut slots = String::new();
@@ -648,6 +654,11 @@ impl Checker<'_> {
         prefix: &[String],
         lib: &str,
     ) -> Result<String> {
+        if let Form::Let(bindings, body) = &expr.form {
+            let (local, head) = self.let_bindings(bindings, env)?;
+            let declaration = self.module_options(body, &local, facts, prefix, lib)?;
+            return Ok(format!("{head}in {declaration})"));
+        }
         if let Some((ty, nix)) = self.value_option(expr, lib)? {
             facts.typed_options.insert(prefix.to_vec(), ty);
             facts.options.insert(prefix.to_vec(), None);
@@ -762,6 +773,9 @@ impl Checker<'_> {
             return Ok(format!("{{ {fields}}}"));
         }
         let value = self.expr(expr, env)?;
+        if let Some(option) = self.policy_option(&value, lib, &expr.span, facts, prefix)? {
+            return Ok(option);
+        }
         if !matches!(value.ty, Type::Dyn | Type::Record(_) | Type::OpenRecord(_)) {
             return Err(Error::at(
                 expr.span.clone(),
@@ -772,7 +786,12 @@ impl Checker<'_> {
             && let Some(ty) = families::declared_type(expr, &facts.requested)
         {
             facts.typed_options.insert(prefix.to_vec(), ty);
-        } else if let Some(value) = families::schema_expr_in(expr, self.path, &facts.requested) {
+        } else if let Some(value) = families::schema_expr_in(
+            expr,
+            self.path,
+            &facts.requested,
+            families::SchemaInputs::new(self.context, env),
+        ) {
             let mut free = BTreeSet::new();
             free_variables(expr, &mut free);
             let args: BTreeSet<_> = free
@@ -884,7 +903,7 @@ impl Checker<'_> {
                 {
                     return Err(Error::at(
                         cond.span.clone(),
-                        format!("expected Bool, found {ty}"),
+                        format!("expected bool, found {ty}"),
                     ));
                 }
                 return self.module_writes(value, path, facts, bindings);

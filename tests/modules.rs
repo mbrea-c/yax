@@ -40,12 +40,10 @@ fn distributed_options_follow_the_destination_and_discovery_membership() {
     // Both accounts still exist. Only the location of the greeting declaration changes.
     w.write(
         "features/machine/accounts.yax",
-        &accounts
-            .replace("greeting: Opt::new(Lines {}),", "")
-            .replace(
-                "options: { banner: Opt::new(Lines {}) }",
-                "options: { banner: Opt::new(Lines {}), greeting: Opt::new(Lines {}) }",
-            ),
+        &accounts.replace("greeting: Lines {},", "").replace(
+            "options: { banner: Lines {} }",
+            "options: { banner: Lines {}, greeting: Lines {} }",
+        ),
     );
     fails(w.cli(&["check"]), "homes.alice.greeting");
     w.write("features/machine/accounts.yax", &accounts);
@@ -56,7 +54,7 @@ fn distributed_options_follow_the_destination_and_discovery_membership() {
     );
     fails(
         w.cli(&["check"]),
-        "homes.alice.banner expects String, found Int",
+        "homes.alice.banner expects str, found int",
     );
     w.write("features/machine/editor.yax", &editor);
     w.write(
@@ -79,7 +77,7 @@ fn namespace_imports_select_public_modules_by_name_in_exported_dependencies() {
     w.write(
         "dep/features/net/ssh.yax",
         r#"
-        pub type Port = Int;
+        pub type Port = int;
         pub module Ssh { labels: ["ssh"] }
         module Internal { labels: ["private"] }
         pub module pkg::elsewhere::Moved { labels: ["elsewhere"] }
@@ -151,7 +149,7 @@ fn directory_declarations_and_relative_namespace_imports() {
         "features/fleet/group/nested/host.yax",
         "pub module Host { name: 42 }",
     );
-    fails(w.cli(&["check"]), "expects String");
+    fails(w.cli(&["check"]), "expects str");
     w.write(
         "features/fleet.yax",
         &fleet.replace(
@@ -185,7 +183,7 @@ fn recursive_mod_supports_file_only_directory_only_and_both() {
         { outputs: _ => { root: Root, recursive: (recursive => recursive)(true), port: 22 as Port } }"#;
     w.write("package.yax", manifest);
     w.write("recursive.yax", "{}");
-    w.write("internal/contracts/ssh.yax", "pub type Port = Int;");
+    w.write("internal/contracts/ssh.yax", "pub type Port = int;");
     w.write("single.yax", r#"pub module One { labels: ["file only"] }"#);
     w.write(
         "features.yax",
@@ -226,8 +224,8 @@ fn recursive_mod_supports_file_only_directory_only_and_both() {
 fn checks_each_import_contract_and_keeps_lexical_captures() {
     let w = Workspace::new();
     let src = r#"
-interface Project extends Module<Dyn> { port: Int }
-interface Base extends Module<Dyn> {}
+interface Project extends Module<any> { port: int }
+interface Base extends Module<any> {}
 module Leaf({ port, ... }) { service: port }
 module Mid({ ... }: Base) { import modules [Leaf]; }
 module Root({ ... }: Project) {
@@ -283,17 +281,14 @@ fn declared_read_write_and_merge_types_survive_foreign_imports() {
         "a.yax",
         &src.replace("lib.mkBefore([\"a\"])", "lib.mkBefore(\"bad\")"),
     );
-    fails(
-        w.cli(&["check", "a.yax"]),
-        "expects List<String>, found String",
-    );
+    fails(w.cli(&["check", "a.yax"]), "expects List<str>, found str");
     w.write(
         "a.yax",
         &src.replace("label: Opt::new(Lines {})", "label: Opt::new(Int {})"),
     );
-    fails(w.cli(&["check", "a.yax"]), "expects Int, found String");
+    fails(w.cli(&["check", "a.yax"]), "expects int, found str");
     w.write("a.yax", &src.replace("lib.mkIf(true", "lib.mkIf(0"));
-    fails(w.cli(&["check", "a.yax"]), "expected Bool, found Int");
+    fails(w.cli(&["check", "a.yax"]), "expected bool, found int");
     w.write("a.yax","module A { options: { x: Opt::new(Lines {}) } } module B { options: { x: Opt::new(Str {}) } } module { import modules [A,B]; }");
     fails(
         w.cli(&["check", "a.yax"]),
@@ -367,7 +362,7 @@ fn deferred_requirements_are_checked_where_selected() {
 fn nested_module_captures_keep_the_importing_argument_type() {
     let w = Workspace::new();
     let src = r#"
-interface Args extends Module<Dyn> { port: Int }
+interface Args extends Module<any> { port: int }
 module Schema { options: { homes: Opt::new(AttrsOfSubmodules {}) } }
 module Settings({ port, ... }) { homes.alice: module {
   options: { port: Opt::new(Int {}) }, config: { port: port }
@@ -376,10 +371,10 @@ module Root({ ... }: Args) { import modules [Settings,Schema]; }
 Root"#;
     w.write("root.yax", src);
     ok(w.cli(&["check", "root.yax"]));
-    w.write("root.yax", &src.replace("port: Int }", "port: String }"));
+    w.write("root.yax", &src.replace("port: int }", "port: str }"));
     fails(
         w.cli(&["check", "root.yax"]),
-        "homes.alice.port expects Int, found String",
+        "homes.alice.port expects int, found str",
     );
 }
 
@@ -488,31 +483,27 @@ fn family_contexts_are_checked_before_any_inventory_is_known() {
     ok(w.cli(&["compile", "fleet.yax"]));
 
     for (before, after, reason) in [
-        (
-            "Accounts, Tyrian, Zathura",
-            "Accounts, Zathura",
-            "homes.<Homes>: unknown field programs",
-        ),
+        ("Accounts, Tyrian", "Accounts", "unknown field programs"),
         ("user.userName", "user.typo", "unknown field typo"),
         (
-            "params(host, user)",
-            "params(host, user, missing)",
+            "params(host: Host, user: User)",
+            "params(host: Host, user: User, missing: str)",
             "family parameter missing is unavailable",
         ),
         (
-            "params(host, user)",
-            "params(host, user, user)",
+            "params(host: Host, user: User)",
+            "params(host: Host, user: User, user: User)",
             "duplicate parameter user",
         ),
         (
-            "({ config, ... }) params(host, user)",
-            "({ user, config, ... }) params(host)",
+            "contribute Homes({ config, ... })",
+            "contribute Homes({ user, config, ... })",
             "module argument user is absent",
         ),
         (
-            "({ config, ... }) params(host, user)",
-            "({ user, config, ... }) params(host, user)",
-            "duplicate parameter user",
+            "contribute Homes({ config, ... })",
+            "contribute Homes({ config, ... }) params(user)",
+            "module header",
         ),
         ("host.label", "host.missing", "unknown field missing"),
         (
@@ -521,11 +512,7 @@ fn family_contexts_are_checked_before_any_inventory_is_known() {
             "declared keyed submodule option",
         ),
         ("in host.users", "in host.label", "inventory expects Attrs"),
-        (
-            "host: Host",
-            "host: String",
-            "cannot select users on String",
-        ),
+        ("host: Host", "host: str", "cannot select users on str"),
         (
             "contribute Homes({ lib",
             "contribute Typo({ lib",
@@ -539,12 +526,34 @@ fn family_contexts_are_checked_before_any_inventory_is_known() {
         (
             "programs.tyrian.enable: true",
             "programs.tyrian.enable: 1",
-            "expects Bool",
+            "expects bool",
         ),
     ] {
         w.write("fleet.yax", &src.replace(before, after));
         fails(w.cli(&["check", "fleet.yax", "--module", "Fleet"]), reason);
     }
+}
+
+#[test]
+fn routed_modules_bind_the_owner_arguments_inventory_and_destination_arguments() {
+    let w = Workspace::new();
+    let source = include_str!("fixtures/routed-arguments.yax");
+    let check = |s: &str| {
+        w.write("fleet.yax", s);
+        w.cli(&["check", "fleet.yax", "--module", "Fleet"])
+    };
+    ok(check(source));
+    let formatted = ok(w.stdin(&["fmt", "-"], source.as_bytes()));
+    ok(check(&formatted));
+    assert_eq!(formatted, ok(w.stdin(&["fmt", "-"], formatted.as_bytes())));
+    fails(
+        check(
+            &source
+                .replace("params(user: User)", "params(user: bool)")
+                .replace(" + user.login", ""),
+        ),
+        "family parameter user expects bool",
+    );
 }
 
 #[test]
@@ -554,9 +563,9 @@ fn family_params_and_native_module_args_can_have_the_same_name() {
     w.write("rows.yax", source);
     ok(w.cli(&["check", "rows.yax", "--module", "Root"]));
     w.write("rows.yax", &source.replace("row: user", "row: \"bad\""));
-    fails(w.cli(&["check", "rows.yax"]), "expects Int");
+    fails(w.cli(&["check", "rows.yax"]), "expects int");
     w.write("rows.yax", &source.replace("native: user", "native: 42"));
-    fails(w.cli(&["check", "rows.yax"]), "expects String");
+    fails(w.cli(&["check", "rows.yax"]), "expects str");
 }
 
 #[test]
@@ -587,16 +596,16 @@ fn module_valued_entrypoints_check_each_selected_graph() {
     fails(
         check(&source.replace(
             "module Guest params(user: User)",
-            "module Guest params(user: User, rack: String)",
+            "module Guest params(user: User, rack: str)",
         )),
         "family parameter rack is unavailable",
     );
     fails(
         check(&source.replace(
             "module Guest params(user: User)",
-            "module Guest params(user: User, host: String)",
+            "module Guest params(user: User, host: str)",
         )),
-        "family parameter host expects String",
+        "family parameter host expects str",
     );
     fails(
         check(&source.replace(
@@ -650,14 +659,17 @@ fn module_valued_entrypoints_check_each_selected_graph() {
 
     fails(
         check(&source.replace(
-            "contribute Systems params(host)",
-            "contribute Systems params(host, user)",
+            "module RadioHost params(host: Host)",
+            "module RadioHost params(host: Host, rack: str)",
         )),
-        "family parameter user is unavailable",
+        "family parameter rack is unavailable",
     );
 
     let captured = source
-        .replace("module Radio {", "module Radio params(user: User) {")
+        .replace(
+            "module RadioHost params(host: Host)",
+            "module RadioHost params(host: Host, user: User)",
+        )
         .replace("devices: [\"rtl-sdr\"]", "devices: [user.userName]");
     fails(check(&captured), "captures user");
     let shared = source.replace(
@@ -704,8 +716,8 @@ fn dependent_list_parameters_check_each_contribution_in_its_destination() {
     assert!(formatted.contains("requires { host: Host }"));
     // An independent row can address Systems even when it shares no parameters
     // with the destination. Its contributions must still be checked.
-    let independent = r#"param(site: String) from ["lab"] entrypoint module {
-        contribute Systems params(site) { typo: site }
+    let independent = r#"param(site: str) from ["lab"] entrypoint module params(site: str) {
+        contribute Systems { typo: site }
     };
     param(host: Host)"#;
     fails(
@@ -737,7 +749,7 @@ fn dependent_list_parameters_check_each_contribution_in_its_destination() {
         ("from host.users", "from host.name", "expects List<User>"),
         (
             "requires { host: Host }",
-            "requires { host: String }",
+            "requires { host: str }",
             "requirement type",
         ),
         (
@@ -750,14 +762,10 @@ fn dependent_list_parameters_check_each_contribution_in_its_destination() {
             "requires { missing } from",
             "unknown row parameter",
         ),
-        ("when user.manageHome", "when user.login", "Bool"),
-        ("homes[user.login]", "homes[user.manageHome]", "String"),
-        (
-            "accounts[user.login]",
-            "accounts[user.manageHome]",
-            "String",
-        ),
-        ("enabled: true", "enabled: 3", "expects Bool"),
+        ("when user.manageHome", "when user.login", "bool"),
+        ("homes[user.login]", "homes[user.manageHome]", "str"),
+        ("accounts[user.login]", "accounts[user.manageHome]", "str"),
+        ("enabled: true", "enabled: 3", "expects bool"),
         ("enabled: true", "typo: true", "typo"),
         (
             "contribute Homes { import modules [Shell]; }",
@@ -792,17 +800,17 @@ fn foreign_keyed_destinations_come_from_the_evaluators_imports() {
     );
     let src = r#"
     module Bind { contribute Systems { import modules [./accounts.nix]; } }
-    module Feature { contribute Homes({ osClass, ... }) params(user) { enabled: user == osClass } }
+    module Feature params(user: str) { contribute Homes({ osClass, ... }) { enabled: user == osClass } }
     module Root {
-      import modules [Bind, Feature];
-      family Systems params(host: String) for (key, host) in {} at systems[key] using import ./eval.nix;
-      family Homes within Systems params(user: String) for (login, user) in {} at accounts[login];
-      options: { systems: Opt::new(Value<Attrs<Dyn>> {}) },
+      import modules [Bind];
+      family Systems params(host: str) for (key, host) in {} at systems[key] using import ./eval.nix;
+      family Homes within Systems params(user: str) for (login, user) in {} at accounts[login] entrypoint Feature;
+      options: { systems: Opt::new(Value<Attrs<any>> {}) },
     }
     Root"#;
     w.write("root.yax", src);
     ok(w.cli(&["check", "root.yax"]));
-    w.write("root.yax", &src.replace("Bind, Feature", "Feature"));
+    w.write("root.yax", &src.replace("[Bind]", "[]"));
     fails(
         w.cli(&["check", "root.yax"]),
         "declared keyed submodule option at systems.<Systems>.accounts",
@@ -813,10 +821,7 @@ fn foreign_keyed_destinations_come_from_the_evaluators_imports() {
         "module argument missingArg is absent",
     );
     w.write("root.yax", &src.replace("user == osClass", "25"));
-    fails(
-        w.cli(&["check", "root.yax"]),
-        "accounts.<Homes>.enabled expects Bool",
-    );
+    fails(w.cli(&["check", "root.yax"]), "enabled expects bool");
 }
 
 #[test]
@@ -870,7 +875,7 @@ fn checked_evaluators_inspect_selected_packages_refinements_and_nested_unions() 
             "missing: true",
             "no option declaration for missing",
         ),
-        ("enabled: true", "enabled: 42", "expects Bool, found Int"),
+        ("enabled: true", "enabled: 42", "expects bool, found int"),
         (
             "hostname: \"laptop\"",
             "hostname: \"bad name\"",
@@ -879,13 +884,9 @@ fn checked_evaluators_inspect_selected_packages_refinements_and_nested_unions() 
         (
             "hostname: \"laptop\"",
             "hostname: 42",
-            "expects String, found Int",
+            "expects str, found int",
         ),
-        (
-            "show: true",
-            "show: 42",
-            "settings.show expects String | Bool",
-        ),
+        ("show: true", "show: 42", "settings.show expects str | bool"),
         ("b: true", "b: \"x\"", "do not fit a single alternative"),
         (
             "modules: [Editor]",
@@ -929,7 +930,7 @@ evalModulesWith(import ./eval.nix, { modules: [Editor] })"#;
     };
     ok(check("str"));
     w.write("main.yax", &src.replace("strict: true", "strict: false"));
-    fails(check("str"), "expects Bool");
+    fails(check("str"), "expects bool");
     w.write("main.yax", src);
     ok(check("str"));
     // A runtime-selected builtin can observe a different environment each session.
@@ -940,7 +941,7 @@ evalModulesWith(import ./eval.nix, { modules: [Editor] })"#;
            options.name = { _type = "option"; type = { inherit name; }; }; }"#,
     );
     ok(check("str"));
-    fails(check("bool"), "expects Bool");
+    fails(check("bool"), "expects bool");
 }
 
 #[test]
@@ -966,7 +967,7 @@ fn reflects_custom_types_coercions_and_partial_submodule_definitions() {
     w.write("package.yax", src);
     ok(w.cli(&["check"]));
     for (before, after, diagnostic) in [
-        ("enabled: true", "enabled: 17", "expects Bool"),
+        ("enabled: true", "enabled: 17", "expects bool"),
         ("names: \"one\"", "names: true", "expects"),
         ("title: \"two\"", "title: 3", "rows expects"),
         ("title: \"two\"", "titel: \"two\"", "rows expects"),
@@ -983,7 +984,7 @@ fn native_modules_check_json_and_freeform_fields_across_imports() {
     w.write("root.yax", src);
     ok(w.cli(&["compile", "root.yax"]));
     for (from, to, error) in [
-        ("enable: true", "enable: 42", "enable expects Bool"),
+        ("enable: true", "enable: 42", "enable expects bool"),
         (
             "theme.contrast: 1.25",
             "theme.contrast: x => x",
@@ -1056,9 +1057,9 @@ fn freeform_submodules_keep_declared_namespaces_and_recursive_contracts() {
         (
             "settings.title: \"hello\"",
             "settings.title: true",
-            "expects String",
+            "expects str",
         ),
-        ("nested.enabled: true", "nested.enabled: 42", "expects Bool"),
+        ("nested.enabled: true", "nested.enabled: 42", "expects bool"),
         ("nested.enabled: true", "nested.free: 42", "nested.free"),
         (
             "settings.table.a.b.c",
@@ -1072,7 +1073,7 @@ fn freeform_submodules_keep_declared_namespaces_and_recursive_contracts() {
     }
     w.write(
         "root.yax",
-        r#"module Schema { options: { source: Opt::new(Value<List<List<List<Int>>>> {}) } }
+        r#"module Schema { options: { source: Opt::new(Value<List<List<List<int>>>> {}) } }
       module Case({ config, ... }) {
         import modules [Schema];
         settings.fromSource: config.source,
@@ -1095,7 +1096,7 @@ fn freeform_submodules_keep_declared_namespaces_and_recursive_contracts() {
             "settings.nested.enabled: config.strings.anyName",
         ),
     );
-    fails(w.cli(&["check", "root.yax"]), "expects Bool, found String");
+    fails(w.cli(&["check", "root.yax"]), "expects bool, found str");
 }
 
 #[test]
@@ -1122,5 +1123,5 @@ fn ordinary_evaluator_calls_use_the_locked_flake_input_before_export() {
         "package.yax",
         &package.replace("enabled: true", "enabled: 123"),
     );
-    fails(w.cli(&["check"]), "option enabled expects Bool, found Int");
+    fails(w.cli(&["check"]), "option enabled expects bool, found int");
 }

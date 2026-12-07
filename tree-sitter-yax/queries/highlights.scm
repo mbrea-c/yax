@@ -21,15 +21,17 @@
 (module_namespace (identifier) @module)
 (family_declaration name: (identifier) @type.definition)
 (family_declaration "for" @keyword.repeat)
-(family_declaration "within" (identifier) @type)
+(family_declaration parent: (identifier) @type)
 (family_declaration "params" "(" (identifier) @variable.parameter)
 (family_declaration "for" "(" (identifier) @variable.parameter "," (identifier) @variable.parameter)
+(family_field ["path" "when" "evaluate" "entrypoint"] @property)
+(module_route name: (identifier) @type)
 (family_contribution name: (identifier) @type)
 (row_parameter name: (identifier) @variable.parameter)
-["param" "requires" "when" "family" "params" "within" "at" "entrypoint" "using" "contribute"] @keyword
-["module" "modules" "pub" "mod" "from" "let" "in" "as"] @keyword
+["param" "requires" "when" "family" "params" "within" "at" "entrypoint" "using" "contribute" "to"] @keyword
+["module" "modules" "pub" "mod" "namespace" "from" "let" "in" "as"] @keyword
 ["if" "then" "else" "match"] @keyword.conditional
-"import" @keyword.import
+["include" "import"] @keyword.import
 ["::" "=" "->" "=>" "+" "++" "==" "!=" "&" "|" "?" "@"] @operator
 ["(" ")" "[" "]" "{" "}" "<" ">"] @punctuation.bracket
 ["." "," ";" ":"] @punctuation.delimiter
@@ -53,7 +55,7 @@
 (compact_type_parameters) @type
 (type_name) @type
 ((type_name) @type.builtin
-  (#any-of? @type.builtin "Bool" "Int" "Float" "String" "Path" "Package" "Json" "Dyn" "Self" "Module"))
+  (#any-of? @type.builtin "bool" "int" "float" "str" "path" "any" "Bool" "Int" "Float" "String" "Path" "Package" "Json" "Dyn" "Self" "Module"))
 ["List" "Attrs"] @type.builtin
 
 ((identifier) @variable.builtin

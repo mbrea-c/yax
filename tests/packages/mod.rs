@@ -24,10 +24,10 @@ fn fleet(w: &Workspace) {
         "pub mod contracts; { outputs: i => { lib.ssh: import pkg/ssh.yax; }; }",
     );
     w.write("policy/contracts.yax", "pub mod ssh; mod hidden;");
-    w.write("policy/contracts/hidden.yax", "pub type Secret = String;");
+    w.write("policy/contracts/hidden.yax", "pub type Secret = str;");
     w.write(
         "policy/contracts/ssh.yax",
-        "pub interface Options { port: Int; } type Secret = Int;",
+        "pub interface Options { port: int; } type Secret = int;",
     );
     w.write(
         "policy/ssh.yax",
@@ -40,9 +40,9 @@ fn typed_inputs_work_without_a_type_import_and_missing_exports_report_the_import
     let w = Workspace::new();
     fleet(&w);
     let root = w.read("package.yax");
-    assert!(ok(w.cli(&["check"])).contains("value: Int"));
+    assert!(ok(w.cli(&["check"])).contains("value: int"));
     w.write("package.yax", &root.replace("port:22", "port:\"bad\""));
-    fails(w.cli(&["check"]), "field port: expected Int, found String");
+    fails(w.cli(&["check"]), "field port: expected int, found str");
     for (path, name) in [("ssh", "Secret"), ("hidden", "Secret"), ("ssh", "Missing")] {
         w.write(
             "package.yax",
@@ -142,12 +142,9 @@ fn follows_checks_the_callers_used_signature_including_return_types() {
     w.write("provider/package.yax",r#"{inputs.helper.path:"../original"; outputs:{helper,...}=>{lib.n:helper.lib.parse("42");};}"#);
     w.write(
         "original/package.yax",
-        "{outputs:i=>{lib.parse:s: String=>42;lib.unrelated:true;};}",
+        "{outputs:i=>{lib.parse:s: str=>42;lib.unrelated:true;};}",
     );
-    w.write(
-        "other/package.yax",
-        "{outputs:i=>{lib.parse:s: String=>99;};}",
-    );
+    w.write("other/package.yax", "{outputs:i=>{lib.parse:s: str=>99;};}");
     w.write("package.yax",r#"{inputs.provider:{path:"./provider";inputs.helper.follows:"other";};inputs.other.path:"./other";outputs:i=>{n:i.provider.lib.n;};}"#);
     ok(w.cli(&["lock"]));
     let reference = ok(w.cli(&["flake-ref"]));
@@ -155,7 +152,7 @@ fn follows_checks_the_callers_used_signature_including_return_types() {
     let lock = w.read("yax.lock");
     w.write(
         "other/package.yax",
-        r#"{outputs:i=>{lib.parse:s: String=>"wrong";};}"#,
+        r#"{outputs:i=>{lib.parse:s: str=>"wrong";};}"#,
     );
     fails(
         w.cli(&["update"]),
@@ -283,16 +280,16 @@ fn native_flake_inputs_honor_transitive_bindings_and_trusted_function_signatures
     );
     w.write(
         "inventory-types.yax",
-        "interface Library { add: Int -> Int; } pub interface Outputs { lib: dyn Library; }",
+        "interface Library { add: int -> int; } pub interface Outputs { lib: dyn Library; }",
     );
     let root = r#"{inputs.inventory:{kind:"flake";url:"path:./inventory";trusted:"./inventory-types.yax";inputs.source.follows:"shared";};inputs.shared:{kind:"flake";url:"path:./new";};outputs:{inventory,...}=>{n:inventory.lib.add(40);};}"#;
     w.write("package.yax", root);
     ok(w.cli(&["lock"]));
-    assert_eq!(ok(w.cli(&["check"])).trim(), "{ n: Int }");
+    assert_eq!(ok(w.cli(&["check"])).trim(), "{ n: int }");
     ok(w.cli(&["export", "-o", "release"]));
     assert_eq!(eval(&w.0, "path:./release", "n"), json!(42));
     w.write("package.yax", &root.replace("add(40)", "add(true)"));
-    fails(w.cli(&["check"]), "expected Int, found Bool");
+    fails(w.cli(&["check"]), "expected int, found bool");
 }
 
 #[test]
@@ -314,7 +311,7 @@ fn follows_descendants_of_external_flakes_without_repinning() {
         r#"{
         inputs.origin: { kind: "flake", path: "./provider" },
         inputs.inner.follows: "origin/leaf",
-        outputs: i => { value: i.inner.value, scale: x: Float => x + 0.5 },
+        outputs: i => { value: i.inner.value, scale: x: float => x + 0.5 },
     }"#,
     );
     let root = r#"{
@@ -339,7 +336,7 @@ fn follows_descendants_of_external_flakes_without_repinning() {
     assert_eq!(eval(&w.0, reference.trim(), "values"), json!([42, 42, 42]));
     assert_eq!(eval(&w.0, reference.trim(), "scale"), json!(1.5));
     w.write("package.yax", &root.replace("scale(1e0)", "scale(1)"));
-    fails(w.cli(&["check"]), "expected Float, found Int");
+    fails(w.cli(&["check"]), "expected float, found int");
     w.write(
         "package.yax",
         &root.replace("nested/origin/leaf", "nested/origin/absent"),
@@ -373,16 +370,16 @@ fn named_git_update_rechecks_uses_and_preserves_a_working_lock_on_failure() {
             ],
         ));
     };
-    w.write("library/sub/package.yax", "{outputs:i=>{f:n: Int=>n;};}");
+    w.write("library/sub/package.yax", "{outputs:i=>{f:n: int=>n;};}");
     commit("integer");
     let rev = ok(run(&git, "git", &["rev-parse", "HEAD"]));
     w.write("package.yax",&format!(r#"{{inputs.lib:{{git:"./library";dir:"sub";branch:"main";}};inputs.fixed:{{git:"./library";dir:"sub";rev:"{}";}};outputs:i=>{{n:i.lib.f(42);m:i.fixed.f(7);}};}}"#,rev.trim()));
     ok(w.cli(&["lock"]));
     let lock = w.read("yax.lock");
-    w.write("library/sub/package.yax", "{outputs:i=>{f:n: String=>n;};}");
+    w.write("library/sub/package.yax", "{outputs:i=>{f:n: str=>n;};}");
     commit("string");
     ok(w.cli(&["check"]));
-    fails(w.cli(&["update", "lib"]), "expected String, found Int");
+    fails(w.cli(&["update", "lib"]), "expected str, found int");
     assert_eq!(w.read("yax.lock"), lock);
     w.write(
         "package.yax",
@@ -397,7 +394,7 @@ fn named_git_update_rechecks_uses_and_preserves_a_working_lock_on_failure() {
 #[test]
 fn imported_interfaces_keep_structural_methods_and_public_reexports() {
     let w = Workspace::new();
-    w.write("policy/contracts.yax","pub interface Port { base: Int; at(self, n: Int): Int = self.base + n; }\n{ make: n: Int => Port { base: n; }; }");
+    w.write("policy/contracts.yax","pub interface Port { base: int; at(self, n: int): int = self.base + n; }\n{ make: n: int => Port { base: n; }; }");
     w.write("policy/package.yax","mod contracts; pub import type { Port } from pkg::contracts; {outputs:i=>{make:(import ./contracts.yax).make;};}");
     w.write("package.yax",r#"import type { Port } from input::policy;
         {inputs.policy.path:"./policy";outputs:i=>let h=i.policy.make(40) as dyn Port; in {n:h:at(2);};}"#);
@@ -424,7 +421,7 @@ fn generic_interfaces_and_values_cross_a_package_boundary() {
     );
     let root = r#"import type { Theme } from input::lib::types;
         { inputs.lib.path:"./lib", outputs:i=>{
-          theme:i.lib.id(Theme<Int>{light:7,dark:4}).dark,
+          theme:i.lib.id(Theme<int>{light:7,dark:4}).dark,
           label:i.lib.id("ok"),
         } }"#;
     w.write("package.yax", root);
@@ -443,7 +440,7 @@ fn dependency_discovery_uses_generic_defaults_and_collection_methods() {
         "package.yax",
         r#"
         interface Location<T> { value:T, path<U>(self,f:T -> U):U=f(self.value) }
-        interface Local extends Location<String> {}
+        interface Local extends Location<str> {}
         let identity=<T>(x:T)=>x; entry=Local { value:"./lib" };
         in { inputs.lib.path: [entry:path(identity)]:fold("",(acc,path)=>path),
              outputs:i=>{answer:i.lib.answer} }
@@ -463,11 +460,11 @@ fn published_nominal_types_link_implementations_from_the_owning_package() {
     );
     w.write(
         "lib/api.yax",
-        "pub struct Host {name:String} pub interface Backend { endpoint(self):String, address(self):String=self:endpoint() }",
+        "pub struct Host {name:str} pub interface Backend { endpoint(self):str, address(self):str=self:endpoint() }",
     );
-    w.write("lib/methods.yax","import type {Host, Backend} from pkg::api; impl Backend for Host { endpoint(self):String=self.name }");
+    w.write("lib/methods.yax","import type {Host, Backend} from pkg::api; impl Backend for Host { endpoint(self):str=self.name }");
     let root = r#"import type {Host,Backend} from input::lib::api;
-        {inputs.lib.path:"./lib",outputs:i=>let host=Host{name:"dev"}; in {a:host:endpoint(),b:Backend::endpoint(host),c:(host as dyn Backend):endpoint(),d:host:address(),e:Backend{endpoint(self):String="dev"}:address()}}"#;
+        {inputs.lib.path:"./lib",outputs:i=>let host=Host{name:"dev"}; in {a:host:endpoint(),b:Backend::endpoint(host),c:(host as dyn Backend):endpoint(),d:host:address(),e:Backend{endpoint(self):str="dev"}:address()}}"#;
     w.write("package.yax", root);
     ok(w.cli(&["lock"]));
     let r = ok(w.cli(&["flake-ref"]));
@@ -478,7 +475,7 @@ fn published_nominal_types_link_implementations_from_the_owning_package() {
         "package.yax",
         &root.replace(
             "{inputs.lib.path",
-            "impl Host { f(self):Int=1 } {inputs.lib.path",
+            "impl Host { f(self):int=1 } {inputs.lib.path",
         ),
     );
     fails(w.cli(&["check"]), "owned by this package");
@@ -488,10 +485,95 @@ fn published_nominal_types_link_implementations_from_the_owning_package() {
 fn manifest_methods_can_select_a_dependency_lazily() {
     let w = Workspace::new();
     w.write("lib/package.yax", "{outputs:i=>{answer:42}}");
-    w.write("package.yax",r#"interface Locator { path(self):String } enum Source { Local {dir:String} }
-        impl Locator for Source {path(self):String=self.dir}
+    w.write("package.yax",r#"interface Locator { path(self):str } enum Source { Local {dir:str} }
+        impl Locator for Source {path(self):str=self.dir}
         let src=Source::Local{dir:"./lib"}; in {inputs.lib.path:Locator::path(src), outputs:i=>{answer:i.lib.answer}}"#);
     ok(w.cli(&["lock"]));
     let r = ok(w.cli(&["flake-ref"]));
     assert_eq!(eval(&w.0, r.trim(), "answer"), json!(42));
+}
+
+#[test]
+fn lexical_inputs_capture_the_owning_package_and_follow_overrides() {
+    let w = Workspace::new();
+    w.write(
+        "tools/package.yax",
+        r#"{outputs: _ => { label: "replacement" }}"#,
+    );
+    w.write(
+        "editor/tools/package.yax",
+        r#"{outputs: _ => { label: "original" }}"#,
+    );
+    w.write("editor/package.yax",r#"pub namespace home; {inputs.tools.path:"./tools", outputs: _ => { homeManagerModules.default: pkg::home::Editor }}"#);
+    w.write(
+        "editor/home.yax",
+        r#"pub module Editor({ tools, ... }) {
+        value: { local: tools, captured: input::tools.label, imported: import ./label.yax },
+    }"#,
+    );
+    w.write("editor/label.yax", "tools.label");
+    let manifest = r#"{ inputs.editor.path:"./editor", inputs.tools.path:"./tools", outputs: _ => { value: editor.homeManagerModules.default } }"#;
+    for (index, expected) in ["original", "replacement"].iter().enumerate() {
+        let manifest = if index == 0 {
+            manifest.to_owned()
+        } else {
+            manifest.replace(
+                "inputs.editor.path:",
+                r#"inputs.editor.inputs.tools.follows:"tools", inputs.editor.path:"#,
+            )
+        };
+        w.write("package.yax", &manifest);
+        let dest = format!("export-{index}");
+        ok(w.cli(&["export", ".", "-o", &dest]));
+        let expr = format!(
+            r#"let f = (import ./{dest}/flake.nix).outputs {{ self = {{}}; }}; in (f.value {{ tools = "argument"; }}).config.value"#
+        );
+        assert_eq!(
+            w.eval(&expr),
+            json!({"local":"argument","captured":expected,"imported":expected})
+        );
+    }
+    w.write("tools/package.yax", r#"{outputs: _ => { label: 42 }}"#);
+    fails(w.cli(&["check"]), "tools.label");
+}
+
+#[test]
+fn imported_option_policies_have_independent_write_and_read_types() {
+    let w = Workspace::new();
+    w.write(
+        "policy/package.yax",
+        include_str!("../../examples/policies/package.yax"),
+    );
+    w.write(
+        "policy/text.yax",
+        include_str!("../../examples/policies/text.yax"),
+    );
+    w.write("package.yax",r#"pub namespace home;
+        { inputs.policy.path:"./policy",
+          outputs: _ => { hm: pkg::home::Editor, simple: policy.paragraphs:merge([], ["one","two"]) } }"#);
+    let home = r#"import type { Opt, JoinedLines } from input::std::options;
+        pub module Editor({ config, ... }) {
+          options: {
+            text: policy.paragraphs,
+            joined: Opt { policy: JoinedLines {}, default: ["hello"], description: "Lua" },
+          },
+          config: { text: config.joined, joined: ["world"] },
+        }"#;
+    w.write("home.yax", home);
+    ok(w.cli(&["export", ".", "-o", "published"]));
+    let outputs = "(import ./published/flake.nix).outputs {self={};}";
+    assert_eq!(w.eval(&format!("({outputs}).simple")), json!("one\n\ntwo"));
+    // The public Nix module API supplies the survivors in its chosen order.
+    let expr = format!(
+        r#"let lib = {{mkOption = x: x; types.mkOptionType = x: x;}}; opt = (({outputs}).hm {{inherit lib;config={{}};}}).options.text; in opt.type.merge ["text"] [{{value="one";}} {{value="two";}}]"#
+    );
+    assert_eq!(w.eval(&expr), json!("one\n\ntwo"));
+    for (before, after) in [
+        (r#"default: ["hello"]"#, r#"default: "bad""#),
+        (r#"joined: ["world"]"#, r#"joined: "bad""#),
+        ("text: config.joined", "text: [config.joined]"),
+    ] {
+        w.write("home.yax", &home.replace(before, after));
+        fails(w.cli(&["check"]), "expects");
+    }
 }

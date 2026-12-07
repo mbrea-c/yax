@@ -1,6 +1,6 @@
 pub interface pkg::contracts::ssh::SshOptions {
-  enabled: Bool,
-  port: Int,
+  enabled: bool,
+  port: int,
 }
 
 (options: dyn SshOptions, { lib, pkgs, ... }) => {

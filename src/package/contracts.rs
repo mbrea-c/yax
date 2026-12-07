@@ -8,6 +8,7 @@ type Scope = BTreeMap<String, Vec<String>>;
 fn selection(expr: &Expr, scope: &Scope) -> Option<Vec<String>> {
     match &expr.form {
         Form::Var(n) => scope.get(n).cloned(),
+        Form::ModuleRef(p) if p.len() == 2 && p[0] == "input" => Some(vec![p[1].clone()]),
         Form::ComputedSelect(base, key) => {
             let Form::String(name) = &key.form else {
                 return None;
@@ -77,6 +78,25 @@ fn uses(expr: &Expr, scope: &Scope, paths: &mut Paths) {
                 }
             }
             uses(body, &local, paths);
+        }
+        Form::Module(m) => {
+            let mut local = scope.clone();
+            for p in &m.params {
+                local.remove(&p.key.name);
+            }
+            for (p, _) in &m.pattern.fields {
+                local.remove(&p.key.name);
+            }
+            if let Some(alias) = &m.pattern.alias {
+                local.remove(&alias.name);
+            }
+            for (expr, bindings) in m.scoped_expressions() {
+                let mut inner = local.clone();
+                for b in bindings {
+                    inner.remove(&b.name);
+                }
+                uses(expr, &inner, paths);
+            }
         }
         Form::Variant(_, _, fields) => {
             for (_, value) in fields {
@@ -201,8 +221,54 @@ pub(super) fn required(
     original: &Api,
     replacement: &Api,
 ) -> Result<BTreeMap<String, Type>> {
+    verify(demands(&file.body, alias), alias, original, replacement)
+}
+
+pub(super) fn lexical_required(
+    file: &File,
+    alias: &str,
+    original: &Api,
+    replacement: &Api,
+) -> Result<BTreeMap<String, Type>> {
+    let scope = if file.config_modules.contains_key(alias) {
+        Scope::new()
+    } else {
+        Scope::from([(alias.to_owned(), vec![alias.to_owned()])])
+    };
+    let mut all = Paths::new();
+    for e in std::iter::once(&file.body).chain(file.config_modules.values()) {
+        uses(e, &scope, &mut all);
+    }
+    for m in file
+        .implementations
+        .iter()
+        .flat_map(|b| &b.methods)
+        .chain(file.interfaces.values().flat_map(|i| &i.methods))
+    {
+        if let Some(body) = &m.body {
+            let mut scope = scope.clone();
+            scope.remove("self");
+            for p in &m.params {
+                scope.remove(&p.key.name);
+            }
+            uses(body, &scope, &mut all);
+        }
+    }
+    let paths = all
+        .into_iter()
+        .filter(|p| p.first().is_some_and(|n| n == alias))
+        .map(|p| p[1..].to_vec())
+        .collect();
+    verify(paths, alias, original, replacement)
+}
+fn verify(
+    paths: Paths,
+    alias: &str,
+    original: &Api,
+    replacement: &Api,
+) -> Result<BTreeMap<String, Type>> {
     let mut required = BTreeMap::new();
-    for path in demands(&file.body, alias) {
+    for path in paths {
         let name = std::iter::once(alias)
             .chain(path.iter().map(String::as_str))
             .collect::<Vec<_>>()

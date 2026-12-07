@@ -1,8 +1,9 @@
-struct User { login: String, manageHome: Bool, entrypoint: Module }
-struct Host { name: String, users: List<User> }
+struct User { login: str, manageHome: bool, entrypoint: Module }
+struct Host { name: str, users: List<User> }
 
-module Login {
-  contribute Systems params(user) {
+module Login params(user: User) {
+  contribute Systems {
+    logins: [user.login],
     import modules [module { accounts[user.login]: { enabled: true } }];
   }
 }
@@ -35,10 +36,6 @@ module Fleet({ config, ... }) {
       devices: Opt::new(Strings {}),
       logins: Opt::new(Strings {}),
     },
-  }
-
-  contribute Systems params(user) {
-    logins: [user.login],
   }
 
   options: {

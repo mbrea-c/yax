@@ -1,7 +1,7 @@
 interface Theme<T> {
   light: T,
   dark: T,
-  pick(self, darkMode: Bool): T = if darkMode then self.dark else self.light,
+  pick(self, darkMode: bool): T = if darkMode then self.dark else self.light,
   map<U>(self, f: T -> U): dyn Theme<U> = Theme {
     light: f(self.light),
     dark: f(self.dark),
@@ -9,7 +9,7 @@ interface Theme<T> {
 }
 
 interface NamedTheme<T> extends Theme<T> {
-  name: String,
+  name: str,
 }
 
 let

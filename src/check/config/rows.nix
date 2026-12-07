@@ -2,6 +2,7 @@
 {
   lib,
   registry,
+  ownerArgs,
   parameters,
   families,
 }:
@@ -34,15 +35,16 @@ let
   # Each traversal visits an import graph for a particular selection. Keep its
   # edges per row, but key actual settings only by the parameters they consume.
   project =
-    row: target: local: origin: value:
+    row: target: local: lexicalArgs: origin: value:
     args@{ config, ... }:
     let
       bound = builtins.isAttrs value && value._type or null == "yax-family-module";
       native = if bound then value.__yaxBind row.values else value;
-      supplied = builtins.mapAttrs (n: _: args.${n} or config._module.args.${n}) (
+      scope = if lexicalArgs == null then args else lexicalArgs;
+      supplied = builtins.mapAttrs (n: _: scope.${n} or scope.config._module.args.${n}) (
         builtins.functionArgs native
       );
-      spec = native (args // supplied // { "yax/families" = names; });
+      spec = native (scope // supplied // { "yax/families" = names; });
       id = spec.key or origin;
       keys = if bound then value.__yaxParamNames else [ ];
       consumed = builtins.listToAttrs (
@@ -63,7 +65,7 @@ let
           edge = builtins.elemAt spec.edges i;
         in
         if edge.native then
-          [ (project row target local (id + ":import:" + toString i + builtins.toJSON consumed) edge.value) ]
+          [ (project row target local lexicalArgs (id + ":import:" + toString i + builtins.toJSON consumed) edge.value) ]
         else
           [ ]
       ) (builtins.length spec.edges);
@@ -82,7 +84,7 @@ let
             let
               captured = map (n: row.indices.${n}) s.captures;
             in
-            project row target (name == target) (id + s.id + builtins.toJSON captured) s.value
+            project row target (name == target) null (id + s.id + builtins.toJSON captured) s.value
           ) spec.slots.${name}
       ) (builtins.attrNames spec.slots);
     in
@@ -113,7 +115,7 @@ let
               r:
               if s.when r.values then
                 [
-                  (project r name (s.family == name) (s.id + builtins.toJSON (map (n: r.indices.${n}) s.requires)) (
+                  (project r name (s.family == name) (if s.family == null then ownerArgs else null) (s.id + builtins.toJSON (map (n: r.indices.${n}) s.requires)) (
                     s.entry r.values
                   ))
                 ]
@@ -129,7 +131,7 @@ let
                   needed = if builtins.isAttrs s.value then s.value.__yaxParamNames or [ ] else [ ];
                   required = builtins.concatMap (n: parameters.${n}.parents ++ [ n ]) needed;
                 in
-                map (r: project r name true s.origin s.value) (expand row required)
+                map (r: project r name true null s.origin s.value) (expand row required)
               ) registry.${name}
               ++ selected;
             config = lib.mkMerge (map (route row) f.children);

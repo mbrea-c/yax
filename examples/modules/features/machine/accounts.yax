@@ -1,15 +1,17 @@
+import type { Lines } from input::std::options;
+
 pub module Accounts {
-  import modules [pkg::schema::Shared];
+  include [pkg::schema::Shared];
 
   homes.alice: module {
     options: {
-      banner: Opt::new(Lines {}),
-      greeting: Opt::new(Lines {}),
+      banner: Lines {},
+      greeting: Lines {},
     },
   },
 
   homes.bob: module {
-    options: { banner: Opt::new(Lines {}) },
+    options: { banner: Lines {} },
 
     config: { banner: "Welcome, Bob" },
   },

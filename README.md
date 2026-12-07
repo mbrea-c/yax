@@ -6,13 +6,13 @@ shifting all three RGB channels.
 
 ```yax
 interface Rgb {
-  red: Int,
-  green: Int,
-  blue: Int,
+  red: int,
+  green: int,
+  blue: int,
 }
 
 interface Color extends Rgb {
-  shade(self, amount: Int): dyn Rgb = {
+  shade(self, amount: int): dyn Rgb = {
     red: self.red + amount,
     green: self.green + amount,
     blue: self.blue + amount,
@@ -42,7 +42,7 @@ before Nix evaluates the palette.
 - **Match every case.** Tagged enums let you describe alternatives such as
   local and SSH deployments. Adding a variant flags every match that needs an
   arm for it.
-- **Keep your Nix code.** Import an existing `.nix` file as `Dyn` and check the
+- **Keep your Nix code.** Import an existing `.nix` file as `any` and check the
   fields you use with a cast. Paths, interpolation, lazy evaluation, and named
   arguments work with existing Nix modules and `callPackage`.
 
@@ -64,21 +64,21 @@ options: dyn Options => {
 }
 ```
 
-- **Types.** Use `Bool`, `Int` (signed 64-bit), `Float` (64-bit floating point), `String`, `Path`, `Package`, `Dyn`,
+- **Types.** Use `bool`, `int` (signed 64-bit), `float` (64-bit floating point), `str`, `path`, `Package`, `any`,
   `List<T>`, `Attrs<T>` (string keys with values of type `T`), and structural records. A record annotation describes required
   fields and accepts extra fields. Declare named record shapes with `interface`.
-  Use `type` to alias existing types, as in `type Port = Int;`,
+  Use `type` to alias existing types, as in `type Port = int;`,
   `type Hosts = List<Host>;`, or `type View = dyn Named & dyn Ports;`. Aliases are
   file-local and can refer to later declarations.
-- **Untagged unions.** `type GitScalar = String | Bool | Int;` accepts each of those Nix values directly.
-  `List<GitScalar>` can mix them. `List<String> | List<Int>` requires a homogeneous list.
-  A field read must work on every alternative. Use `value as String` to narrow a union with a runtime check.
+- **Untagged unions.** `type GitScalar = str | bool | int;` accepts each of those Nix values directly.
+  `List<GitScalar>` can mix them. `List<str> | List<int>` requires a homogeneous list.
+  A field read must work on every alternative. Use `value as str` to narrow a union with a runtime check.
 - **Values.** Write fields as `field: value` and separate them with commas.
   `{ host }` is shorthand for `{ host: host }`. Records support dotted and
   quoted keys. Select a computed string key with `den.hosts.${system}.${hostName}`.
-  A literal string key retains the field’s declared type. A runtime key gives `T` on `Attrs<T>` and `Dyn` on a structural record. Missing keys raise a Nix evaluation error.
-  Float literals include `0.9`, `-1.25`, and `1e-3`. Adding an `Int` and a `Float`
-  produces a `Float`. A `Float` annotation requires a floating-point value.
+  A literal string key retains the field’s declared type. A runtime key gives `T` on `Attrs<T>` and `any` on a structural record. Missing keys raise a Nix evaluation error.
+  Float literals include `0.9`, `-1.25`, and `1e-3`. Adding an `int` and a `float`
+  produces a `float`. A `float` annotation requires a floating-point value.
   Use `null` for the Nix null value, comma-separated lists, relative paths,
   and `if … then … else …`. Use `#` for line comments and `/* … */` for block comments.
 - **Strings.** `"hello ${name}"` interpolates an Yax expression. Double-quoted strings
@@ -86,15 +86,15 @@ options: dyn Options => {
   strings use Nix's `'' … ''` delimiters and indentation rules. Within them,
   `''${HOME}` passes a literal shell expansion through to the script. Interpolating
   a path or derivation retains its Nix store context. Quoted attribute names are static.
-- **Functions and bindings.** Write `x => x` or `x: Int => x + 1` and call it with
+- **Functions and bindings.** Write `x => x` or `x: int => x + 1` and call it with
   `f(41)`. Parentheses around a single parameter are optional, and the formatter
-  omits them. Use parentheses for two or more positional parameters. Write `(x: Int, y: Int) => x + y` for a curried function.
+  omits them. Use parentheses for two or more positional parameters. Write `(x: int, y: int) => x + y` for a curried function.
   Both `f(x, y)` and `f(x)(y)` apply two arguments, and `f(x)` can be
   passed around as a partial application. The checker infers return types. An unannotated parameter has type
-  `Dyn`. Names in a `let … in …` group share a scope and can be referenced
+  `any`. Names in a `let … in …` group share a scope and can be referenced
   before their definition. This version diagnoses cycles in bindings, aliases,
   and Yax imports.
-- **Named arguments.** `{ lib, port: Int ? 22, ... } => body` accepts a
+- **Named arguments.** `{ lib, port: int ? 22, ... } => body` accepts a
   single attribute set. Fields are required unless they have a `?` default.
   Omit `...` to reject extra fields. Defaults are lazy and can refer to other
   parameters. Use `args@{ port ? 22, ... } => body` to also bind the set
@@ -106,7 +106,7 @@ options: dyn Options => {
   If an `outputs` pattern would shadow a name the compiler needs, such as
   `builtins`, Yax emits a sibling `flake.yax-outputs.nix`. Publish it with the flake.
 - **Search paths.** `<nixpkgs/lib>` resolves when Nix evaluates the result.
-  `import <nixpkgs>` imports the resolved Nix expression and has type `Dyn`.
+  `import <nixpkgs>` imports the resolved Nix expression and has type `any`.
   The standard resolver uses Nix's search path (for example, `-I`).
   A lexical `__findFile` takes precedence and can return any Yax value. A Den
   module can therefore use its injected resolver directly:
@@ -118,8 +118,8 @@ options: dyn Options => {
   ```
 
 - **Local imports.** An `import ./ssh.yax` carries its inferred type into the
-  importing file. An `import ./settings.nix` has type `Dyn`. Use an expression
-  such as `settings.port as Int` to check a dynamic value. The compiler rejects
+  importing file. An `import ./settings.nix` has type `any`. Use an expression
+  such as `settings.port as int` to check a dynamic value. The compiler rejects
   a statically known mismatch before it writes output.
 - **Lazy checks.** Generated functions check annotated arguments when Nix
   demands them. A record field or list element can be checked individually.
@@ -135,7 +135,7 @@ choose a type.
 interface Theme<T> {
   light: T,
   dark: T,
-  pick(self, darkMode: Bool): T = if darkMode then self.dark else self.light,
+  pick(self, darkMode: bool): T = if darkMode then self.dark else self.light,
   map<U>(self, f: T -> U): dyn Theme<U> = Theme {
     light: f(self.light),
     dark: f(self.dark),
@@ -143,8 +143,8 @@ interface Theme<T> {
 }
 ```
 
-`Theme { light: 100, dark: 30 }` infers `Theme<Int>` from its fields.
-Use `Theme<Int> { ... }` to supply the argument explicitly. Conflicting
+`Theme { light: 100, dark: 30 }` infers `Theme<int>` from its fields.
+Use `Theme<int> { ... }` to supply the argument explicitly. Conflicting
 field types produce a diagnostic. A child can forward a parameter with
 `interface NamedTheme<T> extends Theme<T>` or specialize it with
 `interface RgbTheme extends Theme<dyn Rgb>`. A method signature without a
@@ -168,7 +168,7 @@ in {
 ```
 
 Extracting a bound or unbound method preserves its type parameters.
-`pick(100, 30)` infers `Int`, and `pick<Int>(100, 30)` supplies it explicitly.
+`pick(100, 30)` infers `int`, and `pick<int>(100, 30)` supplies it explicitly.
 Type arguments add no Nix function parameters. The [theme example](examples/generics/theme.yax)
 uses the same bound method to build a string theme and an integer theme.
 
@@ -176,10 +176,10 @@ uses the same bound method to build a string theme and an integer theme.
 | --- | --- |
 | `List<T>` | `:map(f)`, `:filter(predicate)`, `:any(predicate)`, `:all(predicate)`, `:length()` |
 | `List<T>` | `:fold(initial, (acc, item) => ...)` uses Nix’s strict left fold and returns the initial value for an empty list |
-| `List<T>` | `:append(other)` concatenates two lists. `entries:toAttrs()` turns a list of records with `name: String` and `value: T` into `Attrs<T>` |
+| `List<T>` | `:append(other)` concatenates two lists. `entries:toAttrs()` turns a list of records with `name: str` and `value: T` into `Attrs<T>` |
 | Attribute set | `:keys()`, `:values()`, `:mapAttrs((name, value) => ...)` |
-| Path or path string | `:readFile()` returns the contents as a `String`, `:readDir()` returns an `Attrs<String>` of entry kinds, and `:baseNameOf()` returns the final path component |
-| String | `:replaceStrings(from, to)` takes two lists of strings. `:fromJSON()` returns `Dyn` until you check its shape with `as` |
+| Path or path string | `:readFile()` returns the contents as a `str`, `:readDir()` returns an `Attrs<str>` of entry kinds, and `:baseNameOf()` returns the final path component |
+| String | `:replaceStrings(from, to)` takes two lists of strings. `:fromJSON()` returns `any` until you check its shape with `as` |
 | Nix-convertible values | `:toJSON()` and `:toString()` use the corresponding Nix conversions. Nix reports conversion errors when it forces the value |
 
 Write `left ++ right` to concatenate lists, `a == b` or `a != b` to compare values, and
@@ -203,7 +203,7 @@ For example, `hosts:filter(h => h.enabled):map(h => h.name)` checks the
 predicate and carries the host type into both callbacks. Attribute-set
 operations use Nix’s actual keys, including `__methods` when present.
 A record with mixed value types, or an open interface that admits extra keys,
-gives the callback a `Dyn` value. An explicit
+gives the callback a `any` value. An explicit
 method takes precedence over a collection method of the same name.
 
 ### Enums and matches
@@ -211,7 +211,7 @@ method takes precedence over a collection method of the same name.
 ```yax
 enum DeployTarget {
   Local,
-  Ssh { host: String, port: Int },
+  Ssh { host: str, port: int },
 }
 
 target: DeployTarget => match target {
@@ -295,7 +295,7 @@ own type. Through a `dyn Backend` parameter, use a bound method or write
 
 ### Named receivers and dispatch
 
-`struct SshBackend { host: String }` gives values constructed in different
+`struct SshBackend { host: str }` gives values constructed in different
 modules the same concrete type. Use `impl SshBackend { ... }` for inherent
 methods or `impl Backend for SshBackend { ... }` to check an interface
 implementation. Enums accept both forms. Inside an enum method, `self` can
@@ -317,8 +317,10 @@ A named Yax module compiles to a Nix module function. Its argument pattern
 controls the names available in its body. Several declarations can share a file.
 
 ```yax
+import type { Lines } from input::std::options;
+
 pub module pkg::shell::Schema {
-  options: { shell.banner: Opt::new(Lines {}) },
+  options: { shell.banner: Lines {} },
 }
 
 pub module pkg::shell::Defaults {
@@ -326,15 +328,15 @@ pub module pkg::shell::Defaults {
 }
 
 pub module pkg::shell::Configuration {
-  import modules [pkg::shell::Schema, pkg::shell::Defaults];
+  include [pkg::shell::Schema, pkg::shell::Defaults];
 }
 ```
 
 A package can return `pkg::shell::Configuration` in `outputs`, for example
 as `nixosModules.default`. Another native package can refer to the public
 declaration as `input::policy::shell::Configuration`. Register public names
-with `pub mod` or recursively with `pub recursive mod features;`. Inside a
-module, `import modules from pkg::features::machine;` imports every public
+with `pub namespace` or recursively with `pub recursive namespace features;`. Inside a
+module, `include from pkg::features::machine;` imports every public
 configuration module beneath that namespace, including its subnamespaces. A
 named module contributes once per Nix evaluation even when several imports
 reach it.
@@ -346,11 +348,16 @@ its definitions under `config:`. An optional argument interface, as in
 `module Root({ inputs, ... }: ProjectArgs)`, extends `Module<C>` and
 applies to its import tree. A child can declare a narrower set of requirements.
 
-`Opt::new` supports `Bool`, `Int`, `Str`, `Lines`, `Strings`, and `JoinedLines`.
-`Lines` accepts string contributions and joins them with newlines.
-`JoinedLines` accepts lists of strings and exposes the joined string through
-`config`. The Nix module system performs the merge and applies ordering and
-priorities. `Submodule` and `AttrsOfSubmodules` create nested evaluations.
+Import option policies from `input::std::options`. A bare policy declares an
+option. Use `Opt { policy: Str {}, default: "vi", description: "Editor" }`
+to supply metadata. A policy can come from a binding or another package.
+`OptionPolicy<Write, Read>` checks defaults and assignments against `Write`.
+Reads through `config` have type `Read`. For example, `JoinedLines {}`
+accepts `List<str>` and returns `str`. The module evaluator handles conditions,
+priority and ordering before calling the policy's merge method. See the
+[standard policies](src/stdlib/options.yax) for the public interface and the [Paragraphs package](examples/policies/text.yax) for a custom implementation.
+
+`Submodule` and `AttrsOfSubmodules` create nested evaluations.
 For example, `AttrsOfSubmodules<HomeArgs> { modules: [HomeSchema] }` supplies
 a base module and argument contract to each named home. Both constructors also
 accept `specialArgs`. `DeferredModule` stores module contributions for later
@@ -359,10 +366,12 @@ selection.
 A module can declare a freeform attribute set alongside named options.
 
 ```yax
+import type { Boolean } from input::std::options;
+
 module Settings({ lib, ... }) {
   freeformType: lib.types.attrsOf(lib.types.json),
 
-  options: { enable: Opt::new(Bool {}) },
+  options: { enable: Boolean {} },
 
   config: {
     enable: true,
@@ -444,15 +453,15 @@ param(user: User)
   from host.users
   entrypoint user.entrypoint;
 
-family Systems
-  requires { host }
-  at systems[host.hostName]
-  using args => inputs.nixpkgs.lib.nixosSystem({ modules: args.modules });
+family Systems requires { host } {
+  path: systems[host.hostName],
+  evaluate: args => nixpkgs.lib.nixosSystem({ modules: args.modules }),
+}
 
-family Homes within Systems
-  requires { user }
-  when user.manageHome
-  at "home-manager".users[user.login];
+family Homes in Systems requires { user } {
+  when: user.manageHome,
+  path: "home-manager".users[user.login],
+}
 ```
 
 A parameter source has type `List<T>`. Requirements bring their dependencies
@@ -460,25 +469,25 @@ into scope, so the home uses the current host's users. The expression in
 brackets supplies a string key. Each key must be unique within its enclosing
 family instance.
 
-A parameter entrypoint routes its definitions with `contribute`. For example,
+A parameter entrypoint routes its definitions with `to`. For example,
 this module creates a NixOS account for the user who selected it. It also
 enables Git in that user's home when the fleet creates one.
 
 ```yax
-module Personal {
-  contribute Systems params(user) {
+module Personal params(user: User) {
+  to Systems {
     users.users[user.login]: { isNormalUser: true },
   }
 
-  contribute Homes { programs.git.enable: true }
+  to Homes { programs.git.enable: true }
 }
 ```
 
 Two users selecting `Personal` get two accounts. A server login with
 `manageHome: false` still gets its account. A shared host contribution such as
-`contribute Systems { hardware.rtl-sdr.enable: true }` applies once to the
+`to Systems { hardware.rtl-sdr.enable: true }` applies once to the
 host. Module arguments come from the destination. In
-`contribute Homes({ config, ... }) params(user)`, `config` is the Home Manager
+`to Homes({ config, ... })`, `config` is the Home Manager
 configuration and `user` is the inventory row.
 
 Yax checks each contribution against the options available at its destination,
@@ -594,37 +603,40 @@ import type { SshOptions } from input::policy::contracts::ssh;
 }
 ```
 
-- Native inputs carry their public output types automatically. `import type` introduces names for annotations and casts. An ordinary Nix flake enters as `Dyn`.
-- Declare a module with `mod ssh;` or publish it with `pub mod ssh;`. The root's `contracts` module lives in `contracts.yax`, and its `ssh` child lives in `contracts/ssh.yax`. Use `pub struct`, `pub enum`, `pub interface`, or `pub type` to export a declaration. Use `pub import type { SshOptions } from pkg::contracts::ssh;` to re-export it.
+- Every file can access its package's direct inputs by name. Use `input::tools` when a local binding shadows `tools`. An exported module closes over those inputs, including any `follows` overrides. Its destination still supplies `config`, `pkgs`, and other module arguments.
+- Native inputs carry their public output types automatically. `import type` introduces names for annotations and casts. An ordinary Nix flake enters as `any`.
+- Declare a module with `namespace ssh;` or publish it with `pub namespace ssh;`. The root's `contracts` module lives in `contracts.yax`, and its `ssh` child lives in `contracts/ssh.yax`. Use `pub struct`, `pub enum`, `pub interface`, or `pub type` to export a declaration. Use `pub import type { SshOptions } from pkg::contracts::ssh;` to re-export it.
 - A type import makes public structs, enums, and contracts available to the checker. Implementations belong to the concrete type’s package. The exporter includes their Nix code in a companion module, including when the declaring Yax file contains only declarations.
 - `pkg::contracts::ssh` names a module. `pkg/assets/icon.svg` names a file relative to the owning package. `import pkg/config/defaults.nix` loads a value. Both filesystem paths rebase when compiling with `-o`.
-- Yax infers output signatures, including function arguments and results. For an explicit contract, use a checked cast such as `lib.parse: (import ./parse.nix) as Parser` with `type Parser = String -> Int;`. A trusted Nix input declaration can instead set `inputs.inventory.trusted: "./inventory-types.yax"`, where that file declares an `Outputs` interface. A version-1 interface JSON artifact is also accepted there. Trusted declarations are assertions by the author.
+- Yax infers output signatures, including function arguments and results. For an explicit contract, use a checked cast such as `lib.parse: (import ./parse.nix) as Parser` with `type Parser = str -> int;`. A trusted Nix input declaration can instead set `inputs.inventory.trusted: "./inventory-types.yax"`, where that file declares an `Outputs` interface. A version-1 interface JSON artifact is also accepted there. Trusted declarations are assertions by the author.
 
 ### Publishing a directory of modules
 
 In this `package.yax`, `Machine` selects the network configuration for a NixOS module output.
 
 ```yax
-pub recursive mod features;
+pub recursive namespace features;
 
 pub module Machine {
-  import modules from pkg::features::network;
+  include from pkg::features::network;
 }
 
 { outputs: _ => { nixosModules.default: Machine } }
 ```
 
-Like `pub mod features;`, the recursive form loads `features.yax` when present.
+Like `pub namespace features;`, the recursive form loads `features.yax` when present.
 It also loads the files under `features/`, and the directory can stand on
 its own. Both forms keep the declared name in the namespace. For example,
 `features/network/ssh.yax` has the namespace `pkg::features::network::ssh`.
 The following declarations share that namespace.
 
 ```yax
-pub interface Settings { enable: Bool }
+import type { Boolean } from input::std::options;
+
+pub interface Settings { enable: bool }
 
 pub module OpenSSH {
-  options: { fleet.ssh.enable: Opt::new(Bool {}) },
+  options: { fleet.ssh.enable: Boolean {} },
   config: { fleet.ssh.enable: true },
 }
 ```
@@ -633,8 +645,8 @@ The import in `Machine` includes `pkg::features::network::ssh::OpenSSH`.
 A caller can import `Settings` separately with
 `import type { Settings } from pkg::features::network::ssh;`. A downstream
 Yax package can import the same configuration modules with
-`import modules from input::policy::features::network;`. A bare namespace
-such as `import modules from network::services;` is relative to the file's
+`include from input::policy::features::network;`. A bare namespace
+such as `include from network::services;` is relative to the file's
 module namespace. Selection follows whole name segments in sorted order.
 
 Recursive lookup skips filenames beginning with `_`, hidden files
@@ -709,7 +721,7 @@ metadata.
 | `yax lsp` | Start the language server on standard input/output. |
 
 A direct Nix-flake-style `flake.yax` entry is also supported. It uses the
-ordinary Nix input syntax and `flake.lock`, and its inputs enter as `Dyn`.
+ordinary Nix input syntax and `flake.lock`, and its inputs enter as `any`.
 Existing configurations using that layout can rename their source extensions
 and CLI first, then introduce `package.yax` and typed native inputs gradually.
 
@@ -733,7 +745,7 @@ also identifies literal predicate checks and write-type refinements.
 | Code actions | Fix `{ port = 22 }` to use `:`, switch between `{ host: host }` and `{ host }`, or expand and flatten dotted attribute paths. |
 | Hover and diagnostics | Inspect inferred types, module and family signatures, and Nix option patterns. Clients that prefer Markdown receive Yax code blocks for syntax highlighting. Parse and type errors appear as you edit. |
 
-A plain Nix import opens the `.nix` file. Its value has type `Dyn`, so the
+A plain Nix import opens the `.nix` file. Its value has type `any`, so the
 editor needs a Yax type to suggest its fields. Builtin methods such as `map`
 have types on hover and no Yax declaration to jump to.
 

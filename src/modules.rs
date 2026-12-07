@@ -1,5 +1,5 @@
 use crate::check::{Types, declared_types};
-use crate::parser::parse;
+use crate::parser::parse_at;
 use crate::project::{Buffers, absolute};
 use crate::syntax::{Error, File, Result, Span, Type};
 use serde::{Deserialize, Serialize};
@@ -107,6 +107,7 @@ impl Api {
 
 #[derive(Clone, Default)]
 pub struct Context {
+    pub(crate) toolchain: bool,
     pub nix_lock: std::sync::Arc<serde_json::Value>,
     pub nix_inputs: BTreeMap<String, String>,
     pub nix_local_sources: std::sync::Arc<BTreeMap<String, PathBuf>>,
@@ -247,7 +248,7 @@ pub fn source(buffers: &Buffers, path: &Path) -> Result<String> {
 
 fn parse_module(buffers: &Buffers, path: &Path, site: &Span) -> Result<File> {
     let text = source(buffers, path).map_err(|e| Error::at(site.clone(), e.message))?;
-    parse(&text).map_err(|err| {
+    parse_at(&text, path).map_err(|err| {
         let (line, col) = crate::project::position(&text, err.span.start);
         Error::at(
             site.clone(),
@@ -284,6 +285,10 @@ impl Context {
         let Some(root) = &self.root else {
             return Ok(());
         };
+        if crate::stdlib::owns_directory(root) {
+            self.toolchain = true;
+            self.instance = crate::stdlib::OWNER.into();
+        }
         let mut namespaces = BTreeSet::new();
         let mounts = self.module_files(buffers, &mut namespaces)?;
         self.public_modules = mounts
@@ -381,6 +386,9 @@ impl Context {
         }
         let mut extensions = BTreeMap::<String, BTreeMap<String, (Type, PathBuf)>>::new();
         for path in &reachable {
+            if self.toolchain && path.ends_with("collections.yax") {
+                continue;
+            }
             if !self.files.contains(path) && !source(buffers, path)?.contains("impl") {
                 continue;
             }
@@ -413,6 +421,13 @@ impl Context {
     }
 
     pub fn enum_id(&self, path: &Path, name: &str) -> String {
+        if self.toolchain {
+            return format!(
+                "{}:{}::{name}",
+                crate::stdlib::OWNER,
+                path.file_name().unwrap().to_string_lossy()
+            );
+        }
         if let Some((api, _)) = self
             .exports
             .iter()
@@ -426,6 +441,16 @@ impl Context {
                 .and_then(|root| path.strip_prefix(root).ok())
                 .unwrap_or(path);
             format!("{}:{}::{name}", self.instance, local.display())
+        }
+    }
+
+    /// Only Yax imports inherit the owning package graph. A plain Nix file
+    /// continues to be evaluated in its ordinary lexical environment.
+    pub(crate) fn import_yax(&self, path: &str) -> String {
+        if self.root.is_some() {
+            format!("((with {{ yaxOwnedImport = import; }}; yaxOwnedImport) {path})")
+        } else {
+            format!("(import {path})")
         }
     }
 
@@ -519,7 +544,9 @@ impl Context {
         for item in &file.imports {
             let fail = |m: String| Error::at(item.span.clone(), m);
             for name in &item.names {
-                let ty = if item.path[0] == "input" {
+                let ty = if item.path.starts_with(&["input".into(), "std".into()]) {
+                    crate::stdlib::public_type(&item.path[2..], &name.name)?
+                } else if item.path[0] == "input" {
                     let api = self
                         .inputs
                         .get(&item.path[1])

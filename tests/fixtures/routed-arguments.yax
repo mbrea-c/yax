@@ -1,0 +1,23 @@
+import type { Str } from input::std::options;
+
+struct User { login: str }
+interface FleetArgs extends Module<any> { profilePrefix: str }
+interface HomeArgs extends Module<any> { suffix: str }
+
+module Editor({ profilePrefix, ... }) params(user: User) to Homes({ suffix, ... }) {
+  options: { message: Str {} },
+  config: { message: profilePrefix + user.login + suffix },
+}
+
+module Fleet({ config, ... }: FleetArgs) {
+  param(user: User) from [User { login: "alice" }] entrypoint Editor;
+
+  family Homes requires { user } {
+    path: homes[user.login],
+  }
+
+  options: {
+    homes: Opt::new(AttrsOfSubmodules<HomeArgs> { specialArgs: { suffix: "!" } }),
+  },
+}
+Fleet

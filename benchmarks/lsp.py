@@ -151,7 +151,7 @@ def elapsed(start):
 
 def inventory():
     rows = [f'  Host {{ name:"host-{i:03}", enabled:true }},' for i in range(HOSTS)]
-    return "\n".join(["struct Host { name: String, enabled: Bool }", "[", *rows, "]"])
+    return "\n".join(["struct Host { name: str, enabled: bool }", "[", *rows, "]"])
 
 
 def busy_format(server, directory, samples):
@@ -223,7 +223,7 @@ def editing(server, directory, samples):
             start = time.perf_counter_ns()
             hover = c.request("textDocument/hover", {"textDocument": doc, "position": at})
             duration = elapsed(start)
-            require(hover and hover["contents"]["kind"] == "markdown" and "\nBool\n" in hover["contents"]["value"],
+            require(hover and hover["contents"]["kind"] == "markdown" and "\nbool\n" in hover["contents"]["value"],
                     "incorrect inventory hover")
             if i:
                 samples["hover_warm"].append(duration)
@@ -239,8 +239,8 @@ def editing(server, directory, samples):
 def family_navigation(server, directory, samples):
     types, modules = FLEET.split("module Login", 1)
     login, rest = modules.split("module Desktop", 1)
-    feature = "pub module pkg::features::Login" + login
-    fleet = (types + "module Desktop" + rest).replace("[Login]", "[pkg::features::Login]").replace(
+    feature = "import type { User } from pkg::fleet;\npub module pkg::features::Login" + login
+    fleet = (types + "module Desktop" + rest).replace("struct User", "pub struct User").replace("[Login]", "[pkg::features::Login]").replace(
         "entrypoint: Login", "entrypoint: pkg::features::Login")
     (directory / "package.yax").write_text("pub mod fleet; pub recursive mod features; { outputs: i => {} }")
     (directory / "fleet.yax").write_text(fleet)

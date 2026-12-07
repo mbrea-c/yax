@@ -1,5 +1,5 @@
-interface HomeArgs extends Module<Dyn> {
-  who: String,
+interface HomeArgs extends Module<any> {
+  who: str,
 }
 
 module HomeSchema { options: { greeting: Opt::new(Lines {}) } }

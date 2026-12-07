@@ -143,10 +143,12 @@ impl Checker<'_> {
         // including references to outer variables, builtins and sibling defaults.
         let head = format!("{whole}@{{ {} }}", formals.join(", "));
         let captures = fields.keys().any(|name| {
-            matches!(name.as_str(), "builtins" | "throw" | "null")
-                || name
-                    .strip_prefix("yax_")
-                    .is_some_and(|outer| env.contains_key(outer))
+            matches!(
+                name.as_str(),
+                "builtins" | "throw" | "null" | "yaxPackageInputs" | "yaxOwnedImport"
+            ) || name
+                .strip_prefix("yax_")
+                .is_some_and(|outer| env.contains_key(outer))
                 || name.starts_with("yaxDefault")
                 || (self.local_defaults
                     && !self.defaults.is_empty()

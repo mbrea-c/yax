@@ -1,4 +1,4 @@
-pub recursive mod modules;
+pub recursive namespace modules;
 
 {
   package.name: "ssh-policy",

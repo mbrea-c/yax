@@ -272,6 +272,9 @@ pub(super) fn apply(template: &Type, args: Vec<Type>, span: &Span) -> Result<Typ
         &ps.iter().cloned().zip(args.iter().cloned()).collect(),
         span,
     )?;
+    if matches!(body.as_ref(), Type::List(_) | Type::Attrs(_)) {
+        return Ok(substitute(body, &ps.iter().cloned().zip(args).collect()));
+    }
     Ok(Type::Applied(Box::new(template.clone()), args))
 }
 

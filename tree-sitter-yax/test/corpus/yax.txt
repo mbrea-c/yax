@@ -698,7 +698,8 @@ pkg::shell::Root
 ---
 
 (source_file
-  (module_declaration (identifier))
+  (module_declaration
+    (identifier))
   (config_module_declaration
     (qualified_name
       (identifier)
@@ -720,9 +721,14 @@ pkg::shell::Root
               (identifier))
             (identifier))))
       (module_import
-        (module_namespace (module_path (identifier) (identifier))))
+        (module_namespace
+          (module_path
+            (identifier)
+            (identifier))))
       (module_import
-        (module_namespace (identifier) (identifier)))
+        (module_namespace
+          (identifier)
+          (identifier)))
       (attribute
         (attribute_path
           (identifier))
@@ -744,7 +750,7 @@ Family parameters and destination module arguments
 ==================
 
 module Guest({ config, ... }) params(user: User) {
-  contribute Homes({ osConfig, ... }) params(host, user) {}
+  to Homes({ osConfig, ... }) {}
 }
 module params(login: String) {}
 
@@ -772,11 +778,6 @@ module params(login: String) {}
               (pattern_field
                 (parameter
                   (identifier))))))
-        (contribution_params
-          (parameter
-            (identifier))
-          (parameter
-            (identifier)))
         (module_body))))
   (module_expression
     (module_params

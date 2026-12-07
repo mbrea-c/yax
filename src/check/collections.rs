@@ -65,87 +65,45 @@ impl Receiver {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Builtin {
     name: &'static str,
     receiver: Receiver,
     implementation: &'static str,
 }
 
-const fn method(name: &'static str, receiver: Receiver, implementation: &'static str) -> Builtin {
-    Builtin {
-        name,
-        receiver,
-        implementation,
-    }
+fn builtins() -> impl Iterator<Item = Builtin> {
+    crate::stdlib::collection_methods()
+        .expect("valid toolchain methods")
+        .iter()
+        .map(|(name, (signature, implementation))| {
+            let Type::Function(domain, _) = signature else {
+                unreachable!()
+            };
+            let receiver = match (name.as_str(), domain.as_ref()) {
+                ("add", _) => Receiver::Additive,
+                ("toString", _) => Receiver::Stringable,
+                ("toJSON", _) => Receiver::Json,
+                (_, Type::List(_)) => Receiver::List,
+                (_, Type::Attrs(_)) => Receiver::Attrs,
+                (_, Type::String) => Receiver::String,
+                (_, Type::Union(_)) => Receiver::PathLike,
+                (_, Type::Dyn) => Receiver::Any,
+                _ => unreachable!("unsupported toolchain method receiver"),
+            };
+            Builtin {
+                name,
+                receiver,
+                implementation,
+            }
+        })
 }
-
-const METHODS: &[Builtin] = &[
-    method("add", Receiver::Additive, "a: b: a + b"),
-    method("append", Receiver::List, "a: b: a ++ b"),
-    method("equal", Receiver::Any, "a: b: a == b"),
-    method("different", Receiver::Any, "a: b: a != b"),
-    method("map", Receiver::List, "xs: f: builtins.map f xs"),
-    method("filter", Receiver::List, "xs: f: builtins.filter f xs"),
-    method("any", Receiver::List, "xs: f: builtins.any f xs"),
-    method("all", Receiver::List, "xs: f: builtins.all f xs"),
-    method("length", Receiver::List, "xs: _: builtins.length xs"),
-    method(
-        "fold",
-        Receiver::List,
-        "xs: initial: step: builtins.foldl' step initial xs",
-    ),
-    method("toAttrs", Receiver::List, "xs: _: builtins.listToAttrs xs"),
-    method(
-        "keys",
-        Receiver::Attrs,
-        "attrs: _: builtins.attrNames attrs",
-    ),
-    method(
-        "values",
-        Receiver::Attrs,
-        "attrs: _: builtins.attrValues attrs",
-    ),
-    method(
-        "mapAttrs",
-        Receiver::Attrs,
-        "attrs: f: builtins.mapAttrs f attrs",
-    ),
-    method(
-        "readFile",
-        Receiver::PathLike,
-        "path: _: builtins.readFile path",
-    ),
-    method(
-        "readDir",
-        Receiver::PathLike,
-        "path: _: builtins.readDir path",
-    ),
-    method(
-        "baseNameOf",
-        Receiver::PathLike,
-        "path: _: builtins.baseNameOf path",
-    ),
-    method(
-        "replaceStrings",
-        Receiver::String,
-        "s: from: to: builtins.replaceStrings from to s",
-    ),
-    method("fromJSON", Receiver::String, "s: _: builtins.fromJSON s"),
-    method(
-        "toString",
-        Receiver::Stringable,
-        "x: _: builtins.toString x",
-    ),
-    method("toJSON", Receiver::Json, "x: _: builtins.toJSON x"),
-];
-
-fn builtin(name: &str) -> Option<&'static Builtin> {
-    METHODS.iter().find(|m| m.name == name)
+fn builtin(name: &str) -> Option<Builtin> {
+    builtins().find(|m| m.name == name)
 }
 
 pub(crate) fn method_names(ty: &Type) -> impl Iterator<Item = &'static str> + '_ {
-    METHODS
-        .iter()
+    builtins()
         .filter(move |m| {
             m.receiver.accepts(ty)
                 && (m.name != "toAttrs" || matches!(ty, Type::List(t) if accepts(&entry_type(), t)))
@@ -208,45 +166,31 @@ pub(super) fn select(
     let bound = match (b.receiver, receiver) {
         (Receiver::Any, _) => function(Type::Dyn, Type::Bool),
         (Receiver::Additive, ty) => Type::Overload(addition_cases(ty).unwrap().into()),
-        (Receiver::List, Type::List(t)) => {
-            let predicate = function(*t.clone(), Type::Bool);
-            match name {
-                "append" => function(receiver.clone(), receiver.clone()),
-                "map" => function(function(*t.clone(), result.clone()), list(result)),
-                "filter" => function(predicate, receiver.clone()),
-                "any" | "all" => function(predicate, Type::Bool),
-                "fold" => function(
-                    result.clone(),
-                    function(
-                        function(result.clone(), function(*t.clone(), result.clone())),
-                        result,
-                    ),
-                ),
-                "toAttrs" => {
-                    if !accepts(&entry_type(), t) {
-                        return Err(Error::at(
-                            key.span.clone(),
-                            format!(
-                                "toAttrs expects entries with name: String and value, found {t}"
-                            ),
-                        ));
-                    }
-                    let value = selected_field(t, Some("value"), &key.span)?;
-                    function(Type::Unit, Type::Attrs(Box::new(value)))
-                }
-                "length" => function(Type::Unit, Type::Int),
-                _ => unreachable!(),
+        (Receiver::List, Type::List(t)) if name == "toAttrs" => {
+            if !accepts(&entry_type(), t) {
+                return Err(Error::at(
+                    key.span.clone(),
+                    format!("toAttrs expects entries with name: str and value, found {t}"),
+                ));
             }
+            function(
+                Type::Unit,
+                Type::Attrs(Box::new(selected_field(t, Some("value"), &key.span)?)),
+            )
         }
-        (Receiver::Attrs, Type::Attrs(item)) => match name {
-            "keys" => function(Type::Unit, list(Type::String)),
-            "values" => function(Type::Unit, list(*item.clone())),
-            "mapAttrs" => function(
-                function(Type::String, function(*item.clone(), result.clone())),
-                Type::Attrs(Box::new(result.clone())),
-            ),
-            _ => unreachable!(),
-        },
+        (Receiver::List, Type::List(t)) | (Receiver::Attrs, Type::Attrs(t)) => {
+            let (signature, _) = &crate::stdlib::collection_methods()?[name];
+            let Type::Function(domain, bound) = signature else {
+                unreachable!()
+            };
+            let (Type::List(var) | Type::Attrs(var)) = domain.as_ref() else {
+                unreachable!()
+            };
+            let Type::Param(id) = var.as_ref() else {
+                unreachable!()
+            };
+            generics::substitute(bound, &Types::from([(id.clone(), *t.clone())]))
+        }
         (Receiver::Attrs, Type::Record(fields)) => {
             let value = fields
                 .values()
@@ -287,11 +231,11 @@ pub(super) fn select(
         (bound, format!("(({}) {code})", b.implementation))
     } else {
         (
-            function(receiver.clone(), bound),
+            generics::unbound(receiver.clone(), &bound),
             format!("({})", b.implementation),
         )
     };
-    let sig = if matches!(name, "map" | "fold" | "mapAttrs") {
+    let sig = if name == "mapAttrs" && matches!(receiver, Type::Record(_)) {
         generics::poly(&["U#builtin".into()], sig)
     } else {
         sig

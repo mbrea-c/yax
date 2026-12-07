@@ -523,6 +523,46 @@ impl Checker<'_> {
             None => expected,
         };
         let (mut fields, mut entries_nix) = self.record_fields(&record.fields, env, context)?;
+        if let Some(Type::Named(target)) = &declared
+            && target.id == crate::stdlib::OPT
+        {
+            if !record.methods.is_empty()
+                || !record.arguments.is_empty()
+                || !fields.contains_key("policy")
+                || fields
+                    .keys()
+                    .any(|k| !matches!(k.as_str(), "policy" | "default" | "description"))
+            {
+                return Err(Error::at(
+                    span.clone(),
+                    "Opt requires policy and accepts optional default and description",
+                ));
+            }
+            let (_, write, _) = config::policy_signature(&fields["policy"]).ok_or_else(|| {
+                Error::at(
+                    span.clone(),
+                    "Opt.policy must implement OptionPolicy<Write, Read>",
+                )
+            })?;
+            for (name, expected) in [("default", write), ("description", Type::String)] {
+                if let Some(actual) = fields.get(name)
+                    && !accepts(&expected, actual)
+                {
+                    let location = record
+                        .fields
+                        .iter()
+                        .find(|(p, _)| p[0].name == name)
+                        .map_or(span, |(_, e)| &e.span);
+                    return Err(Error::at(
+                        location.clone(),
+                        format!("option {name} expects {expected}, found {actual}"),
+                    ));
+                }
+            }
+            let mut ty = target.clone();
+            ty.data = Type::Record(fields);
+            return Ok((Type::Named(ty), format!("{{ {entries_nix}}}")));
+        }
         if let Some(key) = &record.constructor
             && let Some(Type::Named(target)) = self.aliases.get(&key.name)
         {
@@ -647,7 +687,7 @@ impl Checker<'_> {
                 {
                     let path = self.provider_path(&info.owner, &info.source, span)?;
                     entries.push(format!(
-                        "{}=(import {path}).{}.{};",
+                        "{}={path}.{}.{};",
                         quote(&key),
                         quote(&info.name),
                         quote(&key)

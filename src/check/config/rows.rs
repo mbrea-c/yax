@@ -253,7 +253,7 @@ impl Checker<'_> {
                     Type::List(Box::new(Type::Dyn)),
                 )]));
                 call_result(&v.ty, &domain, &expr.span, &expr.span)?;
-                let schema = families::schema_expression(expr, self.path).ok_or_else(|| {
+                let schema = self.schema_expression(expr, &local).ok_or_else(|| {
                     Error::at(
                         expr.span.clone(),
                         "family evaluator needs a statically identifiable binding",
@@ -325,7 +325,7 @@ impl Checker<'_> {
             options.push(format!("{{ __yaxFamilies.{name} = {whole}.lib.mkOption {{ type = {whole}.lib.types.listOf {whole}.lib.types.raw; default = []; internal = true; }}; }}"));
             facts.families.insert(f.name.name.clone(), decl);
         }
-        configs.push(format!("(let selectors = [ {} ]; in ({}) {{ lib = {whole}.lib; registry = {whole}.config.__yaxFamilies; parameters = {{ {parameter_defs} }}; families = {{ {families} }}; }})",
+        configs.push(format!("(let selectors = [ {} ]; in ({}) {{ lib = {whole}.lib; ownerArgs = {whole}; registry = {whole}.config.__yaxFamilies; parameters = {{ {parameter_defs} }}; families = {{ {families} }}; }})",
             selectors.into_iter().map(|s|s.nix).collect::<Vec<_>>().join(" "),include_str!("rows.nix")));
         Ok(())
     }

@@ -297,7 +297,8 @@ pub(crate) fn is_identifier(text: &str) -> bool {
 }
 
 pub const BUILTIN_TYPES: &[&str] = &[
-    "Bool", "Int", "Float", "String", "Path", "Package", "Json", "List", "Attrs", "Dyn", "Module",
+    "bool", "int", "float", "str", "path", "any", "Bool", "Int", "Float", "String", "Path",
+    "Package", "Json", "List", "Attrs", "Dyn", "Module",
 ];
 
 fn decode(t: &Token) -> Result<String> {
@@ -349,7 +350,24 @@ pub fn parse(source: &str) -> Result<File> {
     parse_tokens(lex(source)?, &mut |_, _| {})
 }
 
+pub fn parse_at(source: &str, path: &std::path::Path) -> Result<File> {
+    if path.parent().is_some_and(crate::stdlib::owns_directory) {
+        parse_toolchain(source)
+    } else {
+        parse(source)
+    }
+}
+pub fn parse_toolchain(source: &str) -> Result<File> {
+    file_tokens(lex(source)?, &mut |_, _| {}, true)
+}
 pub fn parse_tokens(tokens: Vec<Token<'_>>, mark: &mut dyn FnMut(usize, NameRole)) -> Result<File> {
+    file_tokens(tokens, mark, false)
+}
+pub(crate) fn file_tokens(
+    tokens: Vec<Token<'_>>,
+    mark: &mut dyn FnMut(usize, NameRole),
+    toolchain: bool,
+) -> Result<File> {
     let tokens: Vec<_> = tokens
         .into_iter()
         .filter(|t| t.kind != Kind::Comment)
@@ -375,6 +393,7 @@ pub fn parse_tokens(tokens: Vec<Token<'_>>, mark: &mut dyn FnMut(usize, NameRole
         }
     }
     let mut p = Parser {
+        toolchain,
         tokens: &tokens,
         closes: &closes,
         i: 0,
@@ -397,22 +416,34 @@ pub fn parse_tokens(tokens: Vec<Token<'_>>, mark: &mut dyn FnMut(usize, NameRole
             && p.tokens.get(p.i + 1).is_some_and(|t| {
                 matches!(
                     t.text,
-                    "mod" | "module" | "type" | "interface" | "enum" | "struct" | "import"
-                ) || t.text == "recursive" && p.tokens.get(p.i + 2).is_some_and(|t| t.text == "mod")
+                    "namespace"
+                        | "mod"
+                        | "module"
+                        | "type"
+                        | "interface"
+                        | "enum"
+                        | "struct"
+                        | "import"
+                ) || t.text == "recursive"
+                    && p.tokens
+                        .get(p.i + 2)
+                        .is_some_and(|t| matches!(t.text, "mod" | "namespace"))
             });
         if published {
             let token = p.bump();
             (p.mark)(token.span.start, NameRole::Keyword);
         }
-        let recursive =
-            p.cur().text == "recursive" && p.tokens.get(p.i + 1).is_some_and(|t| t.text == "mod");
+        let recursive = p.cur().text == "recursive"
+            && p.tokens
+                .get(p.i + 1)
+                .is_some_and(|t| matches!(t.text, "mod" | "namespace"));
         if recursive {
             p.expect_marked("recursive", NameRole::Keyword)?;
         }
         let next = p.tokens.get(p.i + 1);
         match p.cur().text {
-            "mod" if recursive || next.is_some_and(|t| t.kind == Kind::Word) => {
-                p.expect_marked("mod", NameRole::Keyword)?;
+            "namespace" | "mod" if recursive || next.is_some_and(|t| t.kind == Kind::Word) => {
+                p.expect_marked(p.cur().text, NameRole::Keyword)?;
                 let key = p.named_key(NameRole::Namespace)?;
                 let declaration = FileModule {
                     public: published,
@@ -477,10 +508,12 @@ pub fn parse_tokens(tokens: Vec<Token<'_>>, mark: &mut dyn FnMut(usize, NameRole
                     span: start..end,
                 });
             }
-            "impl" if next.is_some_and(|t| t.kind == Kind::Word) => {
+            "impl" if next.is_some_and(|t| t.kind == Kind::Word || t.text == "<") => {
                 let keyword = p.bump();
                 (p.mark)(keyword.span.start, NameRole::Keyword);
+                let generics = p.type_parameters()?;
                 let first = p.named_key(NameRole::Type)?;
+                let arguments = p.type_arguments(TypeContext::Annotation)?;
                 let (contract, target) = if p.cur().text == "for" {
                     let token = p.bump();
                     (p.mark)(token.span.start, NameRole::Keyword);
@@ -496,6 +529,8 @@ pub fn parse_tokens(tokens: Vec<Token<'_>>, mark: &mut dyn FnMut(usize, NameRole
                     p.field_separator()?;
                 }
                 implementations.push(ImplBlock {
+                    arguments,
+                    generics,
                     target,
                     contract,
                     methods,
@@ -503,6 +538,9 @@ pub fn parse_tokens(tokens: Vec<Token<'_>>, mark: &mut dyn FnMut(usize, NameRole
             }
             "module" | "type" | "interface" | "enum" | "struct"
                 if next.is_some_and(|t| t.kind == Kind::Word)
+                    && !(p.cur().text == "module"
+                        && next.is_some_and(|t| t.text == "to")
+                        && p.tokens.get(p.i + 2).is_some_and(|t| t.kind == Kind::Word))
                     && !(p.cur().text == "module"
                         && next.is_some_and(|t| t.text == "params")
                         && p.tokens.get(p.i + 2).is_some_and(|t| t.text == "(")
@@ -530,7 +568,9 @@ pub fn parse_tokens(tokens: Vec<Token<'_>>, mark: &mut dyn FnMut(usize, NameRole
                         "qualified type declarations require pub",
                     ));
                 }
-                if BUILTIN_TYPES.contains(&name.as_str()) || !names.insert(name.clone()) {
+                if (!toolchain && BUILTIN_TYPES.contains(&name.as_str()))
+                    || !names.insert(name.clone())
+                {
                     return Err(Error::at(key.span, format!("duplicate type {name}")));
                 }
                 if published {
@@ -583,8 +623,16 @@ pub fn parse_tokens(tokens: Vec<Token<'_>>, mark: &mut dyn FnMut(usize, NameRole
                 } else if keyword.text == "enum" {
                     aliases.insert(name, p.enum_declaration(key, &mut member_names)?);
                 } else if keyword.text == "type" {
+                    let generics = p.type_parameters()?;
                     p.expect("=")?;
-                    aliases.insert(name, p.annotation(TypeContext::Alias)?);
+                    let mut alias = p.annotation(TypeContext::Alias)?;
+                    if !generics.is_empty() {
+                        alias = Annotation {
+                            span: key.span.clone(),
+                            form: TypeForm::Template(key, generics, Box::new(alias)),
+                        };
+                    }
+                    aliases.insert(name, alias);
                     p.expect(";")?;
                 } else {
                     interfaces.insert(name, p.interface(key)?);
@@ -641,6 +689,7 @@ struct ModuleStatements {
 }
 
 struct Parser<'a, 'm> {
+    toolchain: bool,
     mark: &'m mut dyn FnMut(usize, NameRole),
     tokens: &'m [Token<'a>],
     i: usize,
@@ -976,8 +1025,8 @@ impl<'a> Parser<'a, '_> {
                 }
             }
             TypeForm::OpenRecord(fields)
-        } else if matches!(self.cur().text, "List" | "Attrs") {
-            let attrs = self.cur().text == "Attrs";
+        } else if self.toolchain && matches!(self.cur().text, "__list" | "__attrs") {
+            let attrs = self.cur().text == "__attrs";
             self.name(NameRole::Type)?;
             self.expect("<")?;
             let t = self.annotation(context)?;
@@ -1212,7 +1261,7 @@ impl<'a> Parser<'a, '_> {
                     let offset = if self
                         .tokens
                         .get(self.i + 2)
-                        .is_some_and(|t| t.text == "within")
+                        .is_some_and(|t| matches!(t.text, "in" | "within"))
                     {
                         4
                     } else {
@@ -1229,8 +1278,8 @@ impl<'a> Parser<'a, '_> {
                     }
                     continue;
                 }
-                if self.cur().text == "contribute" {
-                    self.expect_marked("contribute", NameRole::Keyword)?;
+                if matches!(self.cur().text, "to" | "contribute") {
+                    self.expect_marked(self.cur().text, NameRole::Keyword)?;
                     let family = self.named_key(NameRole::Type)?;
                     let start = self.cur().span.start;
                     let form = self.config_module(true)?;
@@ -1252,17 +1301,26 @@ impl<'a> Parser<'a, '_> {
                 }
             }
             if let Some(statements) = statements.as_deref_mut()
-                && matches!(self.cur().text, "import" | "discover")
-                && self
-                    .tokens
-                    .get(self.i + 1)
-                    .is_some_and(|t| t.text == "modules")
+                && (self.cur().text == "include"
+                    && self
+                        .tokens
+                        .get(self.i + 1)
+                        .is_some_and(|t| matches!(t.text, "[" | "from"))
+                    || matches!(self.cur().text, "import" | "discover")
+                        && self
+                            .tokens
+                            .get(self.i + 1)
+                            .is_some_and(|t| t.text == "modules"))
             {
                 if self.cur().text == "discover" {
                     return Err(self.error("use `import modules from` with a module namespace"));
                 }
-                self.expect_marked("import", NameRole::Keyword)?;
-                self.expect_marked("modules", NameRole::Keyword)?;
+                if self.cur().text == "include" {
+                    self.expect_marked("include", NameRole::Keyword)?;
+                } else {
+                    self.expect_marked("import", NameRole::Keyword)?;
+                    self.expect_marked("modules", NameRole::Keyword)?;
+                }
                 if self.cur().text == "from" {
                     self.expect_marked("from", NameRole::Keyword)?;
                     let start = self.cur().span.start;
@@ -1397,8 +1455,8 @@ impl<'a> Parser<'a, '_> {
         Ok(())
     }
 
-    fn requirements(&mut self) -> Result<Vec<Parameter>> {
-        self.expect_marked("requires", NameRole::FamilyKeyword)?;
+    fn requirements(&mut self, keyword_role: NameRole) -> Result<Vec<Parameter>> {
+        self.expect_marked("requires", keyword_role)?;
         self.expect_marked("{", NameRole::PatternDelimiter)?;
         let mut names = BTreeSet::new();
         let mut params = Vec::new();
@@ -1432,7 +1490,7 @@ impl<'a> Parser<'a, '_> {
         let ty = self.annotation(TypeContext::Annotation)?;
         self.expect(")")?;
         let requires = if self.cur().text == "requires" {
-            self.requirements()?
+            self.requirements(NameRole::FamilyKeyword)?
         } else {
             Vec::new()
         };
@@ -1450,15 +1508,87 @@ impl<'a> Parser<'a, '_> {
     }
 
     fn row_family(&mut self) -> Result<RowFamily> {
-        self.expect_marked("family", NameRole::FamilyKeyword)?;
+        let nested = self
+            .tokens
+            .get(self.i + 2)
+            .is_some_and(|t| matches!(t.text, "in" | "within"));
+        let requirements = self.i + if nested { 5 } else { 3 };
+        let braced = self
+            .closes
+            .get(requirements)
+            .copied()
+            .flatten()
+            .and_then(|end| self.tokens.get(end + 1))
+            .is_some_and(|t| t.text == "{");
+        let header_role = if braced {
+            NameRole::Keyword
+        } else {
+            NameRole::FamilyKeyword
+        };
+        self.expect_marked("family", header_role)?;
         let name = self.named_key(NameRole::Type)?;
-        let parent = if self.cur().text == "within" {
-            self.expect_marked("within", NameRole::FamilyKeyword)?;
+        let parent = if matches!(self.cur().text, "in" | "within") {
+            self.expect_marked(self.cur().text, NameRole::FamilyKeyword)?;
             Some(self.named_key(NameRole::Type)?)
         } else {
             None
         };
-        let requires = self.requirements()?;
+        let requires = self.requirements(header_role)?;
+        let header_end = self.tokens[self.i - 1].span.end;
+        if self.cur().text == "{" {
+            let mut path = None;
+            let mut condition = None;
+            let mut entrypoint = None;
+            let mut evaluator = None;
+            self.expect_marked("{", NameRole::FieldGroup)?;
+            let mut seen = BTreeSet::new();
+            while !self.take("}") {
+                let field = self.key()?;
+                if !seen.insert(field.name.clone()) {
+                    return Err(Error::at(
+                        field.span,
+                        format!("duplicate family field {}", field.name),
+                    ));
+                }
+                self.expect(":")?;
+                match field.name.as_str() {
+                    "path" => {
+                        let mut destination = vec![self.key()?];
+                        while self.take(".") {
+                            destination.push(self.key()?);
+                        }
+                        self.expect_marked("[", NameRole::IndexStart)?;
+                        let key = self.expr()?;
+                        self.expect("]")?;
+                        path = Some((destination, key));
+                    }
+                    "when" => condition = Some(self.expr()?),
+                    "entrypoint" => entrypoint = Some(self.expr()?),
+                    "evaluate" => evaluator = Some(self.expr()?),
+                    _ => {
+                        return Err(Error::at(
+                            field.span,
+                            format!("unknown family field {}", field.name),
+                        ));
+                    }
+                }
+                self.field_separator()?;
+            }
+            (self.mark)(self.tokens[self.i - 1].span.start, NameRole::StatementEnd);
+            let (destination, key) =
+                path.ok_or_else(|| Error::at(name.span.clone(), "family requires a path"))?;
+            return Ok(RowFamily {
+                header_end,
+                name,
+                parent,
+                requires,
+                condition,
+                destination,
+                key,
+                entrypoint,
+                evaluator,
+            });
+        }
         let condition = self.clause("when")?;
         self.expect_marked("at", NameRole::FamilyKeyword)?;
         let mut destination = vec![self.key()?];
@@ -1472,6 +1602,7 @@ impl<'a> Parser<'a, '_> {
         let evaluator = self.clause("using")?;
         self.expect_marked(";", NameRole::FamilyEnd)?;
         Ok(RowFamily {
+            header_end: self.tokens[self.i - 1].span.start,
             name,
             parent,
             requires,
@@ -1486,8 +1617,8 @@ impl<'a> Parser<'a, '_> {
     fn family(&mut self) -> Result<Family> {
         self.expect_marked("family", NameRole::FamilyKeyword)?;
         let name = self.named_key(NameRole::Type)?;
-        let parent = if self.cur().text == "within" {
-            self.expect_marked("within", NameRole::FamilyKeyword)?;
+        let parent = if matches!(self.cur().text, "in" | "within") {
+            self.expect_marked(self.cur().text, NameRole::FamilyKeyword)?;
             Some(self.named_key(NameRole::Type)?)
         } else {
             None
@@ -1585,12 +1716,15 @@ impl<'a> Parser<'a, '_> {
         };
         let mut params = Vec::new();
         if self.cur().text == "params" {
+            if contribution {
+                return Err(self.error("bind params on the enclosing module header and select it for the intended inventory rows"));
+            }
             self.expect_marked("params", NameRole::Keyword)?;
             self.expect("(")?;
             loop {
                 let key = self.param_key(&mut names)?;
                 let annotation = self.param_annotation()?;
-                if !contribution && annotation.is_none() {
+                if annotation.is_none() {
                     return Err(Error::at(
                         key.span,
                         "declare the type of this module's family parameter",
@@ -1604,10 +1738,26 @@ impl<'a> Parser<'a, '_> {
             self.expect(")")?;
         }
         let start = self.cur().span.start;
-        self.expect("{")?;
         let mut statements = ModuleStatements::default();
-        let Form::Record(mut record) = self.record_body(None, false, Some(&mut statements))? else {
-            unreachable!()
+        let mut record = if !contribution && self.cur().text == "to" {
+            self.expect_marked("to", NameRole::Keyword)?;
+            let family = self.named_key(NameRole::Type)?;
+            let start = self.cur().span.start;
+            let form = self.config_module(true)?;
+            statements.contributions.push((
+                family,
+                Expr {
+                    form,
+                    span: start..self.tokens[self.i - 1].span.end,
+                },
+            ));
+            Record::default()
+        } else {
+            self.expect("{")?;
+            let Form::Record(record) = self.record_body(None, false, Some(&mut statements))? else {
+                unreachable!()
+            };
+            record
         };
         let span = start..self.tokens[self.i - 1].span.end;
         if !record.methods.is_empty() {
@@ -1757,6 +1907,7 @@ impl<'a> Parser<'a, '_> {
                         // name:name. Only an annotation ending at an arrow binds
                         // a parameter. Look ahead without emitting editor roles.
                         let mut probe = Parser {
+                            toolchain: self.toolchain,
                             i: self.i + 2,
                             tokens: self.tokens,
                             closes: self.closes,
@@ -1925,11 +2076,11 @@ impl<'a> Parser<'a, '_> {
             && (self
                 .tokens
                 .get(self.i + 1)
-                .is_some_and(|t| matches!(t.text, "{" | "params"))
+                .is_some_and(|t| matches!(t.text, "{" | "params" | "to"))
                 || self.tokens.get(self.i + 1).is_some_and(|t| t.text == "(")
                     && self.closes[self.i + 1]
                         .and_then(|end| self.tokens.get(end + 1))
-                        .is_some_and(|t| matches!(t.text, "{" | "params")))
+                        .is_some_and(|t| matches!(t.text, "{" | "params" | "to")))
         {
             let token = self.bump();
             (self.mark)(token.span.start, NameRole::Keyword);

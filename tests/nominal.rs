@@ -19,7 +19,7 @@ fn fleet_compiles_to_lazy_native_nix() {
 #[test]
 fn separate_interface_implementations_and_receiver_identity() {
     let w = Workspace::new();
-    let decl = "interface A { f(self):Int } interface B { f(self):Int } struct S {n:Int} impl A for S { f(self):Int=self.n } impl B for S { f(self):Int=self.n+1 }";
+    let decl = "interface A { f(self):int } interface B { f(self):int } struct S {n:int} impl A for S { f(self):int=self.n } impl B for S { f(self):int=self.n+1 }";
     w.write(
         "main.yax",
         &format!("{decl} let s=S{{n:41}}; in [A::f(s),<S as B>::f(s),(s as dyn B):f()]"),
@@ -31,15 +31,15 @@ fn separate_interface_implementations_and_receiver_identity() {
         (format!("{decl} A::f"), ""),
         (format!("{decl} (s: dyn A) => s::f"), "concrete receiver"),
         (
-            "interface A {name:String} enum E {X,Y{name:String}} impl A for E {} 1".into(),
+            "interface A {name:str} enum E {X,Y{name:str}} impl A for E {} 1".into(),
             "E::X is missing field",
         ),
         (
-            "let a={f(self):Int=1}; b={f(self):Int=2}; in a::f(b)()".into(),
+            "let a={f(self):int=1}; b={f(self):int=2}; in a::f(b)()".into(),
             "expected",
         ),
         (
-            "interface A {name:String} let id=<T:A>(x:T)=>x; in id(42)".into(),
+            "interface A {name:str} let id=<T:A>(x:T)=>x; in id(42)".into(),
             "expected",
         ),
     ] {
@@ -48,7 +48,7 @@ fn separate_interface_implementations_and_receiver_identity() {
     }
     w.write(
         "captures.yax",
-        "let make = (n:Int) => {n:n, f(self):Int=n+self.n}; a=make(2); b=make(40); in a::f(b)()",
+        "let make = (n:int) => {n:n, f(self):int=n+self.n}; a=make(2); b=make(40); in a::f(b)()",
     );
     ok(w.cli(&["compile", "captures.yax"]));
     assert_eq!(w.eval("import ./captures.nix"), json!(42));
@@ -57,7 +57,7 @@ fn separate_interface_implementations_and_receiver_identity() {
 #[test]
 fn default_methods_and_bounded_calls_preserve_the_public_value() {
     let w = Workspace::new();
-    let defs = "interface A {n:Int, f(self):Int, g(self):Int=self:f()+1} enum E {V{n:Int}} impl A for E {f(self):Int=self.n}";
+    let defs = "interface A {n:int, f(self):int, g(self):int=self:f()+1} enum E {V{n:int}} impl A for E {f(self):int=self.n}";
     w.write("main.yax",&format!("{defs} let e=E::V{{n:41}}; keep=<T:A>(x:T)=>x; call=<T:A>(x:T)=>x:g(); in {{first:keep(e),second:keep<E>(e),answer:call<E>(e),list:[e] as List<dyn A>}}"));
     ok(w.cli(&["compile", "main.yax"]));
     assert_eq!(
@@ -66,7 +66,7 @@ fn default_methods_and_bounded_calls_preserve_the_public_value() {
     );
     w.write(
         "bad.yax",
-        &format!("{defs} let keep=<T:A>(x:T)=>x; in keep<Int>"),
+        &format!("{defs} let keep=<T:A>(x:T)=>x; in keep<int>"),
     );
     fails(w.cli(&["check", "bad.yax"]), "does not satisfy");
 }
@@ -74,7 +74,7 @@ fn default_methods_and_bounded_calls_preserve_the_public_value() {
 #[test]
 fn bounds_are_checked_on_generic_methods_and_explicit_instantiations() {
     let w = Workspace::new();
-    let defs = "interface A {n:Int} interface Tools {read<T:A>(self,x:T):Int=x.n} struct S {n:Int}";
+    let defs = "interface A {n:int} interface Tools {read<T:A>(self,x:T):int=x.n} struct S {n:int}";
     w.write(
         "main.yax",
         &format!("{defs} let t=Tools{{}}; in [t:read(S{{n:42}}),t:read<S>(S{{n:7}})]"),
@@ -82,8 +82,8 @@ fn bounds_are_checked_on_generic_methods_and_explicit_instantiations() {
     ok(w.cli(&["compile", "main.yax"]));
     assert_eq!(w.eval("import ./main.nix"), json!([42, 7]));
     for expr in [
-        "Tools{}:read<Int>(1)",
-        "let f=<T:A>(x:Int)=>x; in f<Int>(1)",
+        "Tools{}:read<int>(1)",
+        "let f=<T:A>(x:int)=>x; in f<int>(1)",
     ] {
         w.write("bad.yax", &format!("{defs} {expr}"));
         fails(w.cli(&["check", "bad.yax"]), "does not satisfy");
@@ -94,8 +94,8 @@ fn bounds_are_checked_on_generic_methods_and_explicit_instantiations() {
 fn intersections_adapt_at_fields_lists_and_branches_without_forcing_payloads() {
     let w = Workspace::new();
     w.write("foreign.nix", r#"{payload=throw "unused payload";}"#);
-    w.write("main.yax",r#"interface A {f(self):Int} interface B {f(self):Int}
-        struct S {n:Int,payload:String} impl A for S {f(self):Int=self.n} impl B for S {f(self):Int=self.n+1}
+    w.write("main.yax",r#"interface A {f(self):int} interface B {f(self):int}
+        struct S {n:int,payload:str} impl A for S {f(self):int=self.n} impl B for S {f(self):int=self.n+1}
         let s=S{n:41,payload:(import ./foreign.nix).payload};
           pair = x:dyn A & dyn B => [A::f(x), B::f(x)];
           read = x:{ items:List<dyn A> } => x.items:map(b=>b:f());
@@ -111,7 +111,7 @@ fn intersections_adapt_at_fields_lists_and_branches_without_forcing_payloads() {
 #[test]
 fn generic_interface_defaults_dispatch_on_a_bounded_field() {
     let w = Workspace::new();
-    w.write("main.yax","interface A {f(self):Int} struct S {n:Int} impl A for S {f(self):Int=self.n} interface Box<T:A> {item:T, get(self):T=self.item, call(self):Int=self.item:f()} let b=Box{item:S{n:42}}; in [b:call(),b:get():f()]");
+    w.write("main.yax","interface A {f(self):int} struct S {n:int} impl A for S {f(self):int=self.n} interface Box<T:A> {item:T, get(self):T=self.item, call(self):int=self.item:f()} let b=Box{item:S{n:42}}; in [b:call(),b:get():f()]");
     ok(w.cli(&["compile", "main.yax"]));
     assert_eq!(w.eval("import ./main.nix"), json!([42, 42]));
 }
@@ -120,7 +120,7 @@ fn generic_interface_defaults_dispatch_on_a_bounded_field() {
 fn bounded_callback_and_explicit_nix_boundary() {
     let w = Workspace::new();
     w.write("raw.nix", r#"{__tag="V";n=42;}"#);
-    w.write("main.yax","interface A {f(self):Int} enum E {V{n:Int}} impl A for E {f(self):Int=self.n} let op=<T:A>(x:T)=>x:f(); raw=import ./raw.nix as E; in [raw]:map(op)");
+    w.write("main.yax","interface A {f(self):int} enum E {V{n:int}} impl A for E {f(self):int=self.n} let op=<T:A>(x:T)=>x:f(); raw=import ./raw.nix as E; in [raw]:map(op)");
     ok(w.cli(&["compile", "main.yax"]));
     assert_eq!(w.eval("import ./main.nix"), json!([42]));
 }

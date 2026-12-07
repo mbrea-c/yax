@@ -171,7 +171,10 @@ impl Resolver<'_> {
         let mut edges = BTreeMap::new();
         let mut originals = BTreeMap::new();
         for (name, dep) in &manifest.inputs {
-            if name.is_empty() || name == "self" || name.contains('/') {
+            if name.is_empty()
+                || matches!(name.as_str(), "self" | "std" | crate::stdlib::OWNER)
+                || name.contains('/')
+            {
                 return Err(format!("{key}: invalid input name {name}"));
             }
             let mut spec = dep.clone();
@@ -637,7 +640,7 @@ fn check_package(
         let path = &site.path;
         if !cached.contains_key(path) {
             let src = modules::source(buffers, path).map_err(|e| e.message)?;
-            let f = parser::parse(&src).map_err(|e| e.message)?;
+            let f = parser::parse_at(&src, path).map_err(|e| e.message)?;
             let imports = ctx
                 .imported(&f, path, buffers, &mut BTreeSet::new())
                 .map_err(|e| e.message)?;
@@ -680,9 +683,20 @@ fn check_package(
             requires.extend(contracts::required(&entry, name, original, api)?);
         }
         for path in project.files.keys() {
-            let file = parser::parse(&modules::source(buffers, path).map_err(|e| e.message)?)
-                .map_err(|e| e.message)?;
-            for item in file.imports.iter().filter(|i| i.path[0] == "input") {
+            let file = parser::parse_at(
+                &modules::source(buffers, path).map_err(|e| e.message)?,
+                path,
+            )
+            .map_err(|e| e.message)?;
+            for (name, api) in &ctx.inputs {
+                let original = ctx.originals.get(name).unwrap_or(api);
+                requires.extend(contracts::lexical_required(&file, name, original, api)?);
+            }
+            for item in file
+                .imports
+                .iter()
+                .filter(|i| i.path[0] == "input" && i.path[1] != "std")
+            {
                 let name = &item.path[1];
                 let api = &ctx.inputs[name];
                 let original = ctx.originals.get(name).unwrap_or(api);

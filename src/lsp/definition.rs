@@ -37,6 +37,11 @@ impl Documents {
         if let Some(span) = file.type_names.get(name) {
             return Some((path.into(), span.clone()));
         }
+        if crate::stdlib::prelude().contains_key(name) {
+            let path = crate::stdlib::source_file("prelude.yax")?;
+            let file = parser::parse_toolchain(crate::stdlib::PRELUDE).ok()?;
+            return Some((path, file.type_names.get(name)?.clone()));
+        }
         let import = file
             .imports
             .iter()
@@ -48,6 +53,12 @@ impl Documents {
         let target = if import.path[0] == "input" {
             let input = &import.path[1];
             let parts = &import.path[2..];
+            if input == "std" && parts == ["options"] {
+                let path = crate::stdlib::source_file("options.yax")?;
+                let std =
+                    parser::parse_toolchain(&modules::source(&self.text, &path).ok()?).ok()?;
+                return Some((path, std.type_names.get(name)?.clone()));
+            }
             project
                 .context
                 .inputs
@@ -132,6 +143,17 @@ impl Documents {
             }
             _ => return None,
         };
+        self.package_member(path, name, rest, method, seen)
+    }
+
+    fn package_member(
+        &self,
+        path: &Path,
+        name: &str,
+        rest: &[&str],
+        method: bool,
+        seen: &mut BTreeSet<(PathBuf, usize, usize)>,
+    ) -> Option<Site> {
         let ctx = self.project(path).ok()?.context;
         let target = ctx.input_roots.get(name)?.join("package.yax");
         if rest.is_empty() {
@@ -168,8 +190,13 @@ impl Documents {
             Form::Let(_, body) | Form::Cast(body, _) => {
                 self.field_site(path, index, body, keys, method, seen)
             }
+            Form::ModuleRef(p) if p.len() == 2 && p[0] == "input" => {
+                self.package_member(path, &p[1], keys, method, seen)
+            }
             Form::Var(n) => {
-                let binding = index.binding(n, expr.span.start, false)?;
+                let Some(binding) = index.binding(n, expr.span.start, false) else {
+                    return self.package_member(path, n, keys, method, seen);
+                };
                 if let Some(v) = binding.value {
                     return self.field_site(path, index, v, keys, method, seen);
                 }
@@ -246,7 +273,9 @@ impl Documents {
             let info = ty.contract_info()?;
             (&info.owner, &info.source, &info.name)
         };
-        let path = if owner.is_empty() && ctx.root.is_none() {
+        let path = if owner == crate::stdlib::OWNER {
+            crate::stdlib::source_file(source.to_str()?)?
+        } else if owner.is_empty() && ctx.root.is_none() {
             source.clone()
         } else {
             if source
@@ -360,6 +389,20 @@ impl Documents {
                 let ty = project.expression_type(path, &base.span)?;
                 site =
                     self.declared_member(&project.context, &ty, &key.name, access.is_some(), None);
+                if site.is_none()
+                    && access.is_some()
+                    && crate::check::collections::method_names(&ty).any(|n| n == key.name)
+                {
+                    let path = crate::stdlib::source_file("collections.yax")?;
+                    let std =
+                        parser::parse_toolchain(&modules::source(&self.text, &path).ok()?).ok()?;
+                    let m = std
+                        .implementations
+                        .iter()
+                        .flat_map(|b| &b.methods)
+                        .find(|m| m.key.name == key.name)?;
+                    site = Some((path, m.key.span.clone()));
+                }
             }
             return self.file_location(site?);
         }
@@ -367,6 +410,12 @@ impl Documents {
             match &e.form {
                 Form::ModuleRef(qualified) if e.span.contains(&offset) => {
                     let ctx = self.project(path).ok()?.context;
+                    if qualified.len() == 2 && qualified[0] == "input" {
+                        return self.file_location((
+                            ctx.input_roots.get(&qualified[1])?.join("package.yax"),
+                            0..0,
+                        ));
+                    }
                     let path = ctx.config_exports.get(qualified)?.path(&ctx);
                     let syntax = parser::parse(&modules::source(&self.text, &path).ok()?).ok()?;
                     let span = syntax.type_names.get(qualified.last()?)?.clone();
@@ -411,30 +460,32 @@ impl Documents {
             return self.file_location((path.into(), b.site.clone()));
         }
         let role = roles.get(&token.span.start);
-        let site =
-            if role == Some(&NameRole::Type) {
-                index
-                    .binding(token.text, offset, true)
-                    .filter(|b| b.kind == super::index::TYPE_PARAMETER)
-                    .map(|b| (path.into(), b.site.clone()))
-                    .or_else(|| self.type_site(path, &file, token.text, &mut BTreeSet::new()))
-            } else if matches!(
-                role,
-                Some(NameRole::Variable | NameRole::Parameter | NameRole::Function)
-            ) || index.nodes.iter().any(
-                |e| matches!(&e.form,Form::Var(n) if n == token.text && e.span.contains(&offset)),
-            ) {
-                index
-                    .binding(token.text, offset, false)
-                    .map(|b| (path.into(), b.site.clone()))
-                    .or_else(|| {
-                        file.type_names
-                            .get(token.text)
-                            .map(|s| (path.into(), s.clone()))
-                    })
-            } else {
-                None
-            };
+        let site = if role == Some(&NameRole::Type) {
+            index
+                .binding(token.text, offset, true)
+                .filter(|b| b.kind == super::index::TYPE_PARAMETER)
+                .map(|b| (path.into(), b.site.clone()))
+                .or_else(|| self.type_site(path, &file, token.text, &mut BTreeSet::new()))
+        } else if matches!(
+            role,
+            Some(NameRole::Variable | NameRole::Parameter | NameRole::Function)
+        ) || index
+            .nodes
+            .iter()
+            .any(|e| matches!(&e.form,Form::Var(n) if n == token.text && e.span.contains(&offset)))
+        {
+            index
+                .binding(token.text, offset, false)
+                .map(|b| (path.into(), b.site.clone()))
+                .or_else(|| {
+                    file.type_names
+                        .get(token.text)
+                        .map(|s| (path.into(), s.clone()))
+                })
+                .or_else(|| self.package_member(path, token.text, &[], false, &mut BTreeSet::new()))
+        } else {
+            None
+        };
         self.file_location(site?)
     }
 }

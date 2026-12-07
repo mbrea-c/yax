@@ -43,31 +43,19 @@ pub(crate) fn external_impls(
                 ));
             }
         };
-        let contract = block
-            .contract
-            .as_ref()
-            .and_then(|k| aliases.get(&k.name))
-            .and_then(Type::contract_info)
-            .cloned();
-        if block.contract.is_some() && contract.is_none() {
+        let interface = block
+            .contract_annotation()
+            .map(|a| resolve(&a, &Aliases::new(), &mut aliases, &mut BTreeSet::new()))
+            .transpose()?;
+        let contract = interface.as_ref().and_then(Type::contract_info).cloned();
+        if interface.is_some() && contract.is_none() {
             return Err(Error::at(
                 block.target.span.clone(),
                 "impl requires an interface",
             ));
         }
-        // An empty impl still checks the common fields of an enum.
         let mut methods = Vec::new();
-        let sigs = block
-            .contract
-            .as_ref()
-            .map(|k| {
-                aliases
-                    .get(&k.name)
-                    .map(requirements)
-                    .ok_or_else(|| Error::at(k.span.clone(), "unknown implementation interface"))
-            })
-            .transpose()?
-            .unwrap_or_default();
+        let sigs = interface.as_ref().map(requirements).unwrap_or_default();
         if let Some(contract) = &contract {
             for name in &contract.defaults {
                 if !block.methods.iter().any(|m| &m.key.name == name)
@@ -254,6 +242,67 @@ impl Checker<'_> {
         let mut implemented = BTreeSet::new();
         for block in &self.file.implementations {
             let key = &block.target;
+            if self.context.toolchain
+                && self.path.ends_with("collections.yax")
+                && block.contract.is_none()
+            {
+                let outer = self.type_scope.clone();
+                let receiver = if block.generics.is_empty() {
+                    self.annotation(&Annotation {
+                        span: key.span.clone(),
+                        form: TypeForm::Name(key.name.clone()),
+                    })?
+                } else {
+                    let [binder] = block.generics.as_slice() else {
+                        return Err(Error::at(key.span.clone(), "expected one type parameter"));
+                    };
+                    let [argument] = block.arguments.as_slice() else {
+                        return Err(Error::at(key.span.clone(), "expected one type argument"));
+                    };
+                    let argument = match &argument.form {
+                        TypeForm::Value(inner) => inner,
+                        _ => argument,
+                    };
+                    if !matches!(&argument.form, TypeForm::Name(n) if n == &binder.name) {
+                        return Err(Error::at(
+                            argument.span.clone(),
+                            "expected the receiver type parameter",
+                        ));
+                    }
+                    let id = generics::parameter_ids(&block.generics);
+                    generics::bind(&mut self.type_scope, &id);
+                    let item = Box::new(Type::Param(id[0].clone()));
+                    if key.name == "List" {
+                        Type::List(item)
+                    } else {
+                        Type::Attrs(item)
+                    }
+                };
+                for method in &block.methods {
+                    let sig = self.method_signature(method, None)?;
+                    let value = self.implementation(method, &receiver, &sig, &Types::new())?;
+                    if self
+                        .std_methods
+                        .insert(method.key.name.clone(), (value.ty, value.nix))
+                        .is_some()
+                    {
+                        return Err(Error::at(
+                            method.key.span.clone(),
+                            "duplicate standard library method",
+                        ));
+                    }
+                }
+                self.type_scope = outer;
+                continue;
+            }
+            if !block.generics.is_empty()
+                || (block.contract.is_none() && !block.arguments.is_empty())
+            {
+                return Err(Error::at(
+                    key.span.clone(),
+                    "only the toolchain standard library may implement built-in generic types",
+                ));
+            }
             let Some(Type::Named(n)) = self.aliases.get(&key.name).cloned() else {
                 return Err(Error::at(
                     key.span.clone(),
@@ -287,9 +336,9 @@ impl Checker<'_> {
                 return Err(Error::at(key.span.clone(), "impl requires an interface"));
             }
             if let Some(c) = &block.contract {
-                let contract = &self.aliases[&c.name];
-                (self.report_type)(&c.span, contract);
-                let data = shape(contract);
+                let contract = self.annotation(&block.contract_annotation().unwrap())?;
+                (self.report_type)(&c.span, &contract);
+                let data = shape(&contract);
                 let Type::Record(fields) = data.as_ref() else {
                     return Err(Error::at(c.span.clone(), "expected an interface"));
                 };
@@ -328,7 +377,7 @@ impl Checker<'_> {
                     Type::Record(fs) => verify(&n.name, fs)?,
                     _ => unreachable!(),
                 }
-                required = requirements(contract);
+                required = requirements(&contract);
             }
             let entries = targets.entry(n.name.clone()).or_default();
             for m in &block.methods {
@@ -343,18 +392,15 @@ impl Checker<'_> {
                 let v = self.implementation(m, &receiver, &sig, &Types::new())?;
                 let roots = std::mem::take(&mut self.referenced_defaults);
                 let code = self.with_defaults(v.nix, &roots);
-                entries.push(format!(
-                    "{} = {code};",
-                    quote(&slot(qualifier.as_deref(), &m.key.name))
-                ));
+                let slot = slot(qualifier.as_deref(), &m.key.name);
+                if self.context.toolchain {
+                    self.std_methods
+                        .insert(format!("{}::{slot}", n.name), (v.ty, code.clone()));
+                }
+                entries.push(format!("{} = {code};", quote(&slot)));
             }
             for (name, want) in required {
-                let contract = block
-                    .contract
-                    .as_ref()
-                    .and_then(|k| self.aliases.get(&k.name))
-                    .cloned()
-                    .unwrap();
+                let contract = self.annotation(&block.contract_annotation().unwrap())?;
                 let info = contract.contract_info().unwrap();
                 if info.defaults.contains(&name) && !n.methods.contains_key(&slot(None, &name)) {
                     let source = if let Some(origin) = block
@@ -370,7 +416,7 @@ impl Checker<'_> {
                         )
                     } else {
                         let path = self.provider_path(&info.owner, &info.source, &key.span)?;
-                        format!("(import {path}).{}.{}", quote(&info.name), quote(&name))
+                        format!("{path}.{}.{}", quote(&info.name), quote(&name))
                     };
                     let view = Type::View(info.name.clone(), Box::new(contract));
                     let boxed = self.adapt(
@@ -420,6 +466,9 @@ impl Checker<'_> {
         provider: &Path,
         span: &Span,
     ) -> Result<String> {
+        if owner == crate::stdlib::OWNER {
+            return Ok(format!("({})", crate::stdlib::option_methods()?));
+        }
         let source = if self.context.root.is_none() && owner.is_empty() {
             provider.to_path_buf()
         } else {
@@ -457,15 +506,18 @@ impl Checker<'_> {
         } else {
             &source
         };
-        Ok(nix_path(
+        Ok(self.context.import_yax(&nix_path(
             self.out_dir,
             &output.with_extension("yax-methods.nix"),
-        ))
+        )))
     }
 
     fn method_code(&mut self, n: &NamedType, slot: &str, span: &Span) -> Result<String> {
+        if n.owner == crate::stdlib::OWNER {
+            return crate::stdlib::option_method(&n.name, slot, span);
+        }
         Ok(format!(
-            "(import {}).{}.{}",
+            "{}.{}.{}",
             self.method_path(n, slot, span)?,
             quote(&n.name),
             quote(slot)

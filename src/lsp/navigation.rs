@@ -90,7 +90,10 @@ impl Navigation {
             self.declare(
                 path,
                 &f.name.span,
-                format!("family {}]", &text[f.name.span.start..f.key.span.end]),
+                format!(
+                    "family {}",
+                    text[f.name.span.start..f.header_end].trim_end()
+                ),
             );
             // Contributions can explicitly request another row from the same
             // inventory (e.g. a per-user account at the host destination).

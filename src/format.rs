@@ -1,9 +1,9 @@
-use crate::parser::{Kind, NameRole, Token, lex, parse_tokens, whole_strings};
+use crate::parser::{Kind, NameRole, Token, file_tokens, lex, whole_strings};
 use crate::syntax::Result;
 use std::collections::BTreeSet;
 use unicode_width::UnicodeWidthStr;
 
-pub fn format(source: &str, max_width: usize) -> Result<String> {
+pub fn format(source: &str, max_width: usize, path: Option<&std::path::Path>) -> Result<String> {
     let mut tokens = lex(source)?;
     let mut optional_delimiters = BTreeSet::new();
     let mut compact_fields = BTreeSet::new();
@@ -17,41 +17,48 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
     let mut adjacent_settings = BTreeSet::new();
     let mut selectors = BTreeSet::new();
     let mut names = BTreeSet::new();
-    let file = parse_tokens(tokens.clone(), &mut |offset, role| {
-        if role == NameRole::StatementEnd {
-            statement_ends.insert(offset);
-        }
-        if role == NameRole::ModuleItemStart {
-            module_item_starts.insert(offset);
-        }
-        if role == NameRole::IndexStart {
-            indices.insert(offset);
-        }
-        if matches!(role, NameRole::FamilyKeyword | NameRole::FamilyEnd) {
-            family_tokens.insert(offset);
-        }
-        if role == NameRole::OptionalDelimiter {
-            optional_delimiters.insert(offset);
-        } else if role == NameRole::CompactFieldGroup {
-            compact_fields.insert(offset);
-            fields.insert(offset);
-        } else if role == NameRole::FieldGroup {
-            fields.insert(offset);
-        } else if role == NameRole::AdjacentSettingSeparator {
-            adjacent_settings.insert(offset);
-        } else if role == NameRole::FieldSeparator {
-            field_separators.insert(offset);
-        } else if role == NameRole::PatternDelimiter {
-            patterns.insert(offset);
-        } else if role == NameRole::MethodOperator {
-            selectors.insert(offset);
-        } else if matches!(
-            role,
-            NameRole::Property | NameRole::Function | NameRole::Method
-        ) {
-            names.insert(offset);
-        }
-    })?;
+    let toolchain = path
+        .and_then(std::path::Path::parent)
+        .is_some_and(crate::stdlib::owns_directory);
+    let file = file_tokens(
+        tokens.clone(),
+        &mut |offset, role| {
+            if role == NameRole::StatementEnd {
+                statement_ends.insert(offset);
+            }
+            if role == NameRole::ModuleItemStart {
+                module_item_starts.insert(offset);
+            }
+            if role == NameRole::IndexStart {
+                indices.insert(offset);
+            }
+            if matches!(role, NameRole::FamilyKeyword | NameRole::FamilyEnd) {
+                family_tokens.insert(offset);
+            }
+            if role == NameRole::OptionalDelimiter {
+                optional_delimiters.insert(offset);
+            } else if role == NameRole::CompactFieldGroup {
+                compact_fields.insert(offset);
+                fields.insert(offset);
+            } else if role == NameRole::FieldGroup {
+                fields.insert(offset);
+            } else if role == NameRole::AdjacentSettingSeparator {
+                adjacent_settings.insert(offset);
+            } else if role == NameRole::FieldSeparator {
+                field_separators.insert(offset);
+            } else if role == NameRole::PatternDelimiter {
+                patterns.insert(offset);
+            } else if role == NameRole::MethodOperator {
+                selectors.insert(offset);
+            } else if matches!(
+                role,
+                NameRole::Property | NameRole::Function | NameRole::Method
+            ) {
+                names.insert(offset);
+            }
+        },
+        toolchain,
+    )?;
     tokens = whole_strings(source, tokens);
     let mut normalized = Vec::with_capacity(tokens.len());
     let mut item_ends: BTreeSet<_> = file.declaration_ends.into_iter().collect();

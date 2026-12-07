@@ -339,7 +339,7 @@ pub fn run(width: usize) -> io::Result<()> {
             }
             "textDocument/formatting" => match path.as_ref().and_then(|p| docs.text.get(p)) {
                 Some(source) => {
-                    let edits = match format(source, width) {
+                    let edits = match format(source, width, path.as_deref()) {
                         Ok(text) if &text != source => {
                             vec![json!({"range":range(source,&(0..source.len())),"newText":text})]
                         }

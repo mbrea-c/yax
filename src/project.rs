@@ -1,5 +1,4 @@
 use crate::check::{Checker, ReportType, Value, nix_path};
-use crate::parser::parse;
 use crate::syntax::{Error, Form, Span, Type};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -282,7 +281,7 @@ impl<'a> Project<'a> {
         source: &str,
         report_type: &mut ReportType<'_>,
     ) -> crate::syntax::Result<(Value, bool)> {
-        let mut file = parse(source)?;
+        let mut file = crate::parser::parse_at(source, path)?;
         if path.file_name().is_some_and(|n| n == "package.yax") {
             crate::check::retain_outputs(&mut file.body);
         }
@@ -395,7 +394,13 @@ impl<'a> Project<'a> {
                     ));
                 }
             };
-            Ok(Value::new(ty, format!("(import {})", nix_path(dir, &dest))))
+            let path = nix_path(dir, &dest);
+            let code = if p.ends_with(".yax") {
+                context.import_yax(&path)
+            } else {
+                format!("(import {path})")
+            };
+            Ok(Value::new(ty, code))
         };
         Checker::run(
             crate::check::SourceFile {

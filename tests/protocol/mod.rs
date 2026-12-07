@@ -122,7 +122,7 @@ fn module_imports_families_and_receivers_have_consistent_semantic_roles() {
         for (token, role) in [
             ("pkg", "property"),
             ("import", "keyword"),
-            ("modules", "keyword"),
+            ("include", "keyword"),
             ("input", "namespace"),
             ("policy", "namespace"),
             ("contracts", "namespace"),
@@ -131,10 +131,10 @@ fn module_imports_families_and_receivers_have_consistent_semantic_roles() {
             ("network", "namespace"),
             ("features", "namespace"),
             ("Base", "type"),
-            ("contribute", "keyword"),
+            ("to", "keyword"),
             ("requires", "keyword"),
-            ("at", "keyword"),
-            ("within", "keyword"),
+            ("path", "property"),
+            ("in", "keyword"),
             ("param", "keyword"),
             ("Homes", "type"),
             ("channel", "method"),
@@ -167,7 +167,7 @@ fn module_imports_families_and_receivers_have_consistent_semantic_roles() {
 fn computed_key_and_float_have_editor_types_and_tokens() {
     let w = Workspace::new();
     let uri = Url::from_file_path(w.0.join("key.yax")).unwrap();
-    let source = r#"key: String => { value: 0.25 }.${key}"#;
+    let source = r#"key: str => { value: 0.25 }.${key}"#;
     let doc = json!({"uri":uri.as_str()});
     let mut requests = vec![
         json!({"id":0,"method":"initialize"}),
@@ -182,11 +182,8 @@ fn computed_key_and_float_have_editor_types_and_tokens() {
     }
     requests.extend(shutdown());
     let frames = session(&w, requests);
-    assert_eq!(response(&frames, 2)["result"]["contents"]["value"], "Float");
-    assert_eq!(
-        response(&frames, 3)["result"]["contents"]["value"],
-        "String"
-    );
+    assert_eq!(response(&frames, 2)["result"]["contents"]["value"], "float");
+    assert_eq!(response(&frames, 3)["result"]["contents"]["value"], "str");
     let legend = &response(&frames, 0)["result"]["capabilities"]["semanticTokensProvider"]["legend"]
         ["tokenTypes"];
     let tokens = highlights(source, response(&frames, 1), legend);
@@ -235,7 +232,7 @@ fn semantic_tokens_follow_syntax_scope_and_unsaved_edits() {
     let w = Workspace::new();
     let uri = Url::from_file_path(w.0.join("colors.yax")).unwrap();
     let doc = json!({"uri":uri.as_str()});
-    let source = "interface Opt { if: Int; }\r\nlet f = (x: dyn Opt) => x.if + 1;\r\nin { \"🦊\": f({ if: 2; }); file: import ./old.nix; } # 尾";
+    let source = "interface Opt { if: int; }\r\nlet f = (x: dyn Opt) => x.if + 1;\r\nin { \"🦊\": f({ if: 2; }); file: import ./old.nix; } # 尾";
     let broken = "🦊 \"unfinished\r\n# still highlighted\r\ntrue";
     let tokens = |id| json!({"id":id,"method":"textDocument/semanticTokens/full","params":{"textDocument":doc}});
     let mut requests = vec![
@@ -258,7 +255,7 @@ fn semantic_tokens_follow_syntax_scope_and_unsaved_edits() {
         ("interface", "keyword"),
         ("Opt", "type"),
         ("if", "property"),
-        ("Int", "type"),
+        ("int", "type"),
         ("let", "keyword"),
         ("f", "function"),
         ("=", "operator"),
@@ -299,7 +296,7 @@ fn semantic_tokens_follow_syntax_scope_and_unsaved_edits() {
 fn grouped_parameters_accept_arbitrary_line_breaks_in_the_editor() {
     let w = Workspace::new();
     let uri = Url::from_file_path(w.0.join("multiline.yax")).unwrap();
-    let source = "let add = (\r\n  first: Int, # first operand\n\tsecond: Int,\nthird: Int,\n)\n=> first + second + third; in add(1,\n 2,\t3)";
+    let source = "let add = (\r\n  first: int, # first operand\n\tsecond: int,\nthird: int,\n)\n=> first + second + third; in add(1,\n 2,\t3)";
     let args = ["--max-width", "23"];
     let expected = ok(w.stdin(&["fmt", args[0], args[1], "-"], source.as_bytes()));
     let mut requests = vec![
@@ -322,7 +319,7 @@ fn native_input_hover_and_diagnostics_follow_unsaved_provider_signatures() {
     let w = Workspace::new();
     let manifest = r#"{inputs.policy.path:"./policy";outputs:{policy,...}=>{port:policy.lib.ssh({port:22;});};}"#;
     let provider =
-        "interface Options { port: Int; } { outputs:i=>{lib.ssh:o: dyn Options=>o.port;}; }";
+        "interface Options { port: int; } { outputs:i=>{lib.ssh:o: dyn Options=>o.port;}; }";
     w.write("package.yax", manifest);
     w.write("policy/package.yax", provider);
     let root = Url::from_file_path(w.0.join("package.yax")).unwrap();
@@ -331,14 +328,14 @@ fn native_input_hover_and_diagnostics_follow_unsaved_provider_signatures() {
         json!({"id":0,"method":"initialize","params":{"rootUri":Url::from_directory_path(&w.0).unwrap().as_str()}}),
         open(&root, manifest),
         json!({"id":1,"method":"textDocument/hover","params":{"textDocument":{"uri":root.as_str()},"position":{"line":0,"character":manifest.find("ssh(").unwrap()}}}),
-        open(&dependency, &provider.replace("Int", "String")),
+        open(&dependency, &provider.replace(": int", ": str")),
     ];
     requests.extend(shutdown());
     let frames = client::checked_session(&w, &["lsp"], requests, &root);
     let hover = response(&frames, 1)["result"]["contents"]["value"]
         .as_str()
         .unwrap();
-    assert_eq!(hover, "(dyn Options) -> Int");
+    assert_eq!(hover, "(dyn Options) -> int");
     let error = frames
         .iter()
         .filter(|f| f["params"]["uri"] == root.as_str())
@@ -346,7 +343,7 @@ fn native_input_hover_and_diagnostics_follow_unsaved_provider_signatures() {
         .find(|d| {
             d["message"]
                 .as_str()
-                .is_some_and(|m| m.contains("field port: expected String, found Int"))
+                .is_some_and(|m| m.contains("field port: expected str, found int"))
         })
         .unwrap();
     assert_eq!(
@@ -364,7 +361,7 @@ fn hover_distinguishes_inventory_and_native_arguments_with_the_same_name() {
     for (id, line) in [
         "contribute Homes({ user",
         "native: user",
-        "contribute Homes params(user)",
+        "module Row params(user: int)",
         "row: user",
     ]
     .iter()
@@ -380,7 +377,7 @@ fn hover_distinguishes_inventory_and_native_arguments_with_the_same_name() {
     }
     messages.extend(shutdown());
     let frames = session(&w, messages);
-    for (id, expected) in [(1, "String"), (2, "String"), (3, "Int"), (4, "Int")] {
+    for (id, expected) in [(1, "str"), (2, "str"), (3, "int"), (4, "int")] {
         assert_eq!(
             response(&frames, id)["result"]["contents"]["value"],
             expected
@@ -412,7 +409,7 @@ evalModulesWith(import ./eval.nix, { modules: [Editor] })"#;
     let frames = session(&w, requests);
     assert_eq!(
         response(&frames, 1)["result"]["contents"],
-        json!({"kind":"plaintext","value":"String\nNix option pattern: [a-z]+"})
+        json!({"kind":"plaintext","value":"str\nNix option pattern: [a-z]+"})
     );
     let mut messages = vec![
         json!({"id":0,"method":"initialize","params":{"capabilities":{"textDocument":{"hover":{"contentFormat":["markdown","plaintext"]}}}}}),
@@ -428,7 +425,7 @@ evalModulesWith(import ./eval.nix, { modules: [Editor] })"#;
     let frames = session(&w, messages);
     assert_eq!(
         response(&frames, 1)["result"]["contents"],
-        json!({"kind":"markdown","value":"```yax\nString\n```\n\nNix option pattern\n\n```text\n[a-z]+\n```"})
+        json!({"kind":"markdown","value":"```yax\nstr\n```\n\nNix option pattern\n\n```text\n[a-z]+\n```"})
     );
 }
 
@@ -453,32 +450,26 @@ fn hover_targets_the_attribute_name_and_its_inferred_type() {
     // Each needle starts at the key being requested. The expected range covers
     // the literal source spelling, including quotes and escapes.
     let cases = [
-        (&flake, fleet, "description:", "description", "String"),
+        (&flake, fleet, "description:", "description", "str"),
         (
             &flake,
             fleet,
             "inputs.inventory.url:",
             "inputs",
-            "{ inventory: { url: String }, policy: { url: String } }",
+            "{ inventory: { url: str }, policy: { url: str } }",
         ),
         (
             &flake,
             fleet,
             "inputs.policy.url:",
             "inputs",
-            "{ inventory: { url: String }, policy: { url: String } }",
+            "{ inventory: { url: str }, policy: { url: str } }",
         ),
-        (
-            &flake,
-            fleet,
-            "inventory.url:",
-            "inventory",
-            "{ url: String }",
-        ),
-        (&flake, fleet, "url: \"path:./inventory\"", "url", "String"),
-        (&flake, fleet, "ssh(laptop)", "ssh", "Dyn"),
-        (&module, quoted, r#""a\u002eb":"#, r#""a\u002eb""#, "Int"),
-        (&module, quoted, r#""a.b""#, r#""a.b""#, "Int"),
+        (&flake, fleet, "inventory.url:", "inventory", "{ url: str }"),
+        (&flake, fleet, "url: \"path:./inventory\"", "url", "str"),
+        (&flake, fleet, "ssh(laptop)", "ssh", "any"),
+        (&module, quoted, r#""a\u002eb":"#, r#""a\u002eb""#, "int"),
+        (&module, quoted, r#""a.b""#, r#""a.b""#, "int"),
     ];
     let mut expected = Vec::new();
     for (uri, source, needle, key, ty) in cases {
@@ -528,7 +519,7 @@ fn stdio_advertises_features_and_formats_the_unsaved_buffer() {
         response(&frames, 1)["result"][0]["range"]["end"]["character"],
         source.encode_utf16().count()
     );
-    assert_eq!(response(&frames, 2)["result"]["contents"]["value"], "Int");
+    assert_eq!(response(&frames, 2)["result"]["contents"]["value"], "int");
     assert_eq!(response(&frames, 3)["error"]["code"], -32601);
     assert_eq!(response(&frames, 50)["result"], Value::Null);
 }
@@ -536,7 +527,7 @@ fn stdio_advertises_features_and_formats_the_unsaved_buffer() {
 #[test]
 fn diagnostics_use_unsaved_imports_versions_and_utf16_ranges() {
     let w = Workspace::new();
-    w.write("lib.yax", "(n: Int) => n");
+    w.write("lib.yax", "(n: int) => n");
     let entry = Url::from_file_path(w.0.join("entry.yax")).unwrap();
     let lib = Url::from_file_path(w.0.join("lib.yax")).unwrap();
     let initial = r#"let emoji = "🦊"; in (import ./lib.yax)(false)"#;
@@ -544,8 +535,8 @@ fn diagnostics_use_unsaved_imports_versions_and_utf16_ranges() {
     let mut requests = vec![
         json!({"id":0,"method":"initialize"}),
         open(&entry, initial),
-        open(&lib, "(n: Int) => n"),
-        json!({"method":"textDocument/didChange","params":{"textDocument":doc,"contentChanges":[{"text":"(n: Bool) => n"}]}}),
+        open(&lib, "(n: int) => n"),
+        json!({"method":"textDocument/didChange","params":{"textDocument":doc,"contentChanges":[{"text":"(n: bool) => n"}]}}),
         json!({"method":"textDocument/didClose","params":{"textDocument":doc}}),
     ];
     requests.extend(shutdown());
@@ -570,7 +561,7 @@ fn diagnostics_use_unsaved_imports_versions_and_utf16_ranges() {
         error["message"]
             .as_str()
             .unwrap()
-            .contains("expected Int, found Bool")
+            .contains("expected int, found bool")
     );
     assert_eq!(*updates[2], json!([]));
     assert_eq!(updates[3], updates[0]);
@@ -581,7 +572,7 @@ fn interface_selectors_share_parsing_hover_and_semantic_tokens() {
     let w = Workspace::new();
     let uri = Url::from_file_path(w.0.join("host.yax")).unwrap();
     let doc = json!({"uri":uri.as_str()});
-    let src = "interface A { f(self, n:Int):Int=n; }\ninterface B extends A {}\nlet a=B{}; in [(a : f)(1),a :: f(a,2)]";
+    let src = "interface A { f(self, n:int):int=n; }\ninterface B extends A {}\nlet a=B{}; in [(a : f)(1),a :: f(a,2)]";
     let expected = ok(w.stdin(&["fmt", "-"], src.as_bytes()));
     let mut req = vec![
         json!({"id":0,"method":"initialize"}),
@@ -621,13 +612,13 @@ fn interface_selectors_share_parsing_hover_and_semantic_tokens() {
     }
     assert_eq!(
         response(&frames, 3)["result"]["contents"]["value"],
-        "(Int) -> Int"
+        "(int) -> int"
     );
     assert!(
         response(&frames, 4)["result"]["contents"]["value"]
             .as_str()
             .unwrap()
-            .ends_with("-> (Int) -> Int")
+            .ends_with("-> (int) -> int")
     );
 }
 
@@ -636,7 +627,7 @@ fn named_parameters_and_lookups_are_highlighted_in_unsaved_buffers() {
     let w = Workspace::new();
     let uri = Url::from_file_path(w.0.join("module.yax")).unwrap();
     let doc = json!({"uri":uri.as_str()});
-    let source = "{ xs: List\n<Int>, __findFile, ... } => { xs:xs; aspect:<kiln/amethyst>; }";
+    let source = "{ xs: List\n<int>, __findFile, ... } => { xs:xs; aspect:<kiln/amethyst>; }";
     let mut req = vec![
         json!({"id":0,"method":"initialize"}),
         open(&uri, source),
@@ -650,14 +641,14 @@ fn named_parameters_and_lookups_are_highlighted_in_unsaved_buffers() {
     let tokens = highlights(source, response(&frames, 1), legend);
     for (word, kind) in [
         ("xs", "parameter"),
-        ("Int", "type"),
+        ("int", "type"),
         ("<kiln/amethyst>", "string"),
     ] {
         assert!(tokens.contains(&(word.into(), kind.into())), "{tokens:?}");
     }
     assert_eq!(
         response(&frames, 2)["result"]["contents"]["value"],
-        "List<Int>"
+        "List<int>"
     );
 }
 
@@ -666,7 +657,7 @@ fn bare_annotation_and_method_selection_have_distinct_editor_roles() {
     let w = Workspace::new();
     let uri = Url::from_file_path(w.0.join("bare.yax")).unwrap();
     let doc = json!({"uri":uri.as_str()});
-    let source = "let inc = n:\n Int => n + 1; host = { port(self, n: Int): Int = n; }; in (host:port)(inc(41))";
+    let source = "let inc = n:\n int => n + 1; host = { port(self, n: int): int = n; }; in (host:port)(inc(41))";
     let mut req = vec![
         json!({"id":0,"method":"initialize"}),
         open(&uri, source),
@@ -679,7 +670,7 @@ fn bare_annotation_and_method_selection_have_distinct_editor_roles() {
         ["tokenTypes"];
     let tokens = highlights(source, response(&frames, 1), legend);
     assert!(tokens.contains(&("n".into(), "parameter".into())));
-    assert!(tokens.contains(&("Int".into(), "type".into())));
+    assert!(tokens.contains(&("int".into(), "type".into())));
     assert_eq!(
         tokens
             .iter()
@@ -687,7 +678,7 @@ fn bare_annotation_and_method_selection_have_distinct_editor_roles() {
             .count(),
         1
     );
-    assert_eq!(response(&frames, 2)["result"]["contents"]["value"], "Int");
+    assert_eq!(response(&frames, 2)["result"]["contents"]["value"], "int");
 }
 
 #[test]
@@ -711,7 +702,7 @@ fn lsp_formats_lists_and_attribute_sets_at_its_configured_width() {
 fn interpolation_hover_and_semantic_tokens_inside_embedded_lua() {
     let w = Workspace::new();
     let uri = Url::from_file_path(w.0.join("embedded.yax")).unwrap();
-    let source = "host: String => { extraConfigLua: ''\r\n  print(\"🦊 ${host}\")\r\n''; }";
+    let source = "host: str => { extraConfigLua: ''\r\n  print(\"🦊 ${host}\")\r\n''; }";
     let col = "  print(\"🦊 ${".encode_utf16().count();
     for augment in [true, false] {
         let mut requests = vec![
@@ -739,7 +730,7 @@ fn interpolation_hover_and_semantic_tokens_inside_embedded_lua() {
             !augment
         );
         let hover = &response(&frames, 2)["result"];
-        assert_eq!(hover["contents"]["value"], "String");
+        assert_eq!(hover["contents"]["value"], "str");
         assert_eq!(hover["range"]["start"], json!({"line":1,"character":col}));
     }
 }
@@ -748,7 +739,7 @@ fn interpolation_hover_and_semantic_tokens_inside_embedded_lua() {
 fn enum_patterns_expose_types_and_semantic_tokens() {
     let w = Workspace::new();
     let uri = Url::from_file_path(w.0.join("target.yax")).unwrap();
-    let source = "enum Target { Local, Ssh { port: Int } }\ntarget: Target => match target {\n  Target::Local => 22,\n  Target::Ssh { port } => port,\n}";
+    let source = "enum Target { Local, Ssh { port: int } }\ntarget: Target => match target {\n  Target::Local => 22,\n  Target::Ssh { port } => port,\n}";
     let doc = json!({"uri":uri.as_str()});
     let mut requests = vec![
         json!({"id":0,"method":"initialize"}),
@@ -768,13 +759,13 @@ fn enum_patterns_expose_types_and_semantic_tokens() {
     ] {
         assert!(tokens.iter().any(|(text, ty)| text == word && ty == kind));
     }
-    assert_eq!(response(&frames, 2)["result"]["contents"]["value"], "Int");
+    assert_eq!(response(&frames, 2)["result"]["contents"]["value"], "int");
 }
 #[test]
 fn generic_method_hover_and_tokens_follow_callback_types() {
     let w = Workspace::new();
     let uri = Url::from_file_path(w.0.join("palette.yax")).unwrap();
-    let src = "interface Box<T> { item:T }\nlet id=<U>(x:U)=>x; in [Box<Int>{item:7}]:map(box=>id(box.item))";
+    let src = "interface Box<T> { item:T }\nlet id=<U>(x:U)=>x; in [Box<int>{item:7}]:map(box=>id(box.item))";
     let doc = json!({"uri":uri.as_str()});
     let col = src.lines().nth(1).unwrap().find("box=>").unwrap();
     let mut req = vec![
@@ -798,7 +789,7 @@ fn generic_method_hover_and_tokens_follow_callback_types() {
     }
     assert_eq!(
         response(&frames, 2)["result"]["contents"]["value"],
-        "Box<Int>"
+        "Box<int>"
     );
 }
 
@@ -806,7 +797,7 @@ fn generic_method_hover_and_tokens_follow_callback_types() {
 fn nominal_method_hover_and_qualified_semantic_tokens() {
     let w = Workspace::new();
     let uri = Url::from_file_path(w.0.join("backend.yax")).unwrap();
-    let src = "interface Backend {f(self):Int}\nstruct Host {n:Int}\nimpl Backend for Host {f(self):Int=self.n}\nlet h=Host{n:42}; in Backend::f(h)";
+    let src = "interface Backend {f(self):int}\nstruct Host {n:int}\nimpl Backend for Host {f(self):int=self.n}\nlet h=Host{n:42}; in Backend::f(h)";
     let doc = json!({"uri":uri.as_str()});
     let mut req = vec![
         json!({"id":0,"method":"initialize"}),

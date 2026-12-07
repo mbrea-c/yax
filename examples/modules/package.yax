@@ -1,6 +1,6 @@
-pub mod root;
+pub namespace root;
 
-pub recursive mod features;
+pub recursive namespace features;
 
 {
   package.name: "module-example",

@@ -16,8 +16,10 @@ fn family_navigation_follows_selected_modules_and_unsaved_rows() {
     let fixture = include_str!("../fixtures/row-parameters.yax");
     let (types, modules) = fixture.split_once("module Login").unwrap();
     let (login, rest) = modules.split_once("module Desktop").unwrap();
-    let feature = format!("pub module pkg::features::Login{login}");
+    let feature =
+        format!("import type {{ User }} from pkg::fleet;\npub module pkg::features::Login{login}");
     let fleet = format!("{types}module Desktop{rest}")
+        .replace("struct User", "pub struct User")
         .replace("[Login]", "[pkg::features::Login]")
         .replace("entrypoint: Login", "entrypoint: pkg::features::Login");
     w.write("features/login.yax", &feature);
@@ -25,7 +27,7 @@ fn family_navigation_follows_selected_modules_and_unsaved_rows() {
     w.write(
         "features/unrelated.yax",
         r#"pub module pkg::features::Unrelated {
-      param(key: String) from ["unused"];
+      param(key: str) from ["unused"];
       family Systems requires { key } at systems[key];
       options: { systems: Opt::new(AttrsOfSubmodules {}) },
     }"#,
@@ -69,7 +71,7 @@ fn family_navigation_follows_selected_modules_and_unsaved_rows() {
         11,
         "definition",
         &dep,
-        &token(&feature, "params(user)", "user"),
+        &token(&feature, "params(user: User)", "user"),
     ));
     messages.push(first(
         12,
@@ -98,7 +100,7 @@ fn family_navigation_follows_selected_modules_and_unsaved_rows() {
     assert_eq!(*result(2), location(&dep, &declare));
     assert_eq!(
         result(3)["contents"],
-        json!({"kind":"markdown","value":"```yax\nmodule pkg::features::Login\n```"})
+        json!({"kind":"markdown","value":"```yax\nmodule pkg::features::Login params(user: User)\n```"})
     );
     assert_eq!(result(3)["range"], imported);
     let highlights = result(4).as_array().unwrap();
@@ -116,11 +118,11 @@ fn family_navigation_follows_selected_modules_and_unsaved_rows() {
         (7, &host),
         (8, &user),
         (9, &family),
-        (11, &user),
-        (12, &user),
     ] {
         assert_eq!(*result(id), location(&main, r), "request {id}");
     }
+    let binding = token(&feature, "params(user: User)", "user");
+    assert_eq!(*result(12), location(&dep, &binding));
     assert_eq!(result(10)["range"], contrib);
     assert_eq!(
         result(10)["contents"]["value"],
@@ -140,7 +142,7 @@ fn references_distinguish_a_native_argument_from_a_family_parameter() {
     let w = Workspace::new();
     let uri = Url::from_file_path(w.0.join("family.yax")).unwrap();
     let source = include_str!("../fixtures/family-args.yax");
-    let row = token(source, "params(user: Int)", "user");
+    let row = token(source, "params(user: int)", "user");
     let native = token(source, "Homes({ user", "user");
     let mut messages = vec![json!({"id":0,"method":"initialize"}), open(&uri, source)];
     for (id, site) in [(1, &row), (2, &native)] {
@@ -154,7 +156,7 @@ fn references_distinguish_a_native_argument_from_a_family_parameter() {
     messages.extend(shutdown());
     let frames = session(&w, messages);
     let rows = response(&frames, 1)["result"].as_array().unwrap();
-    assert_eq!(rows.len(), 4, "{rows:?}");
+    assert_eq!(rows.len(), 2, "{rows:?}");
     assert!(rows.contains(&json!({"range":token(source,"row: user","user"),"kind":2})));
     let native_refs = response(&frames, 2)["result"].as_array().unwrap();
     assert_eq!(native_refs.len(), 2);
@@ -170,13 +172,13 @@ fn a_discovered_contribution_can_have_two_family_definitions() {
     );
     let fleet = r#"module First {
       import modules from pkg::parts;
-      param(name: String) from ["one"];
+      param(name: str) from ["one"];
       family Homes requires { name } at first[name];
       options: { first: Opt::new(AttrsOfSubmodules {}) },
     }
     module Second {
       import modules from pkg::parts;
-      param(name: String) from ["two"];
+      param(name: str) from ["two"];
       family Homes requires { name } at second[name];
       options: { second: Opt::new(AttrsOfSubmodules {}) },
     }

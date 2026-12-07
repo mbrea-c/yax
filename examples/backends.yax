@@ -1,24 +1,24 @@
 interface Backend {
-  name: String,
-  endpoint(self): String,
+  name: str,
+  endpoint(self): str,
 }
 
 struct SshBackend {
-  name: String,
-  host: String,
+  name: str,
+  host: str,
 }
 
 impl Backend for SshBackend {
-  endpoint(self): String = self.host,
+  endpoint(self): str = self.host,
 }
 
 enum Target {
-  Local { name: String },
-  Remote { name: String, host: String },
+  Local { name: str },
+  Remote { name: str, host: str },
 }
 
 impl Backend for Target {
-  endpoint(self): String = match self {
+  endpoint(self): str = match self {
     Target::Local { .. } => "localhost",
     Target::Remote { host, .. } => host,
   },

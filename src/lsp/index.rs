@@ -58,6 +58,15 @@ impl<'a> Index<'a> {
             }
         }
         for block in &file.implementations {
+            if let Some(first) = block.generics.first() {
+                let end = file
+                    .declaration_ends
+                    .iter()
+                    .copied()
+                    .find(|end| *end > first.span.start)
+                    .unwrap_or(len);
+                index.type_params(&block.generics, &(first.span.start..end));
+            }
             for method in &block.methods {
                 index.method(method, None);
             }

@@ -1,11 +1,13 @@
-pub module pkg::features::Accounts({ inputs, ... }) {
-  contribute Systems {
-    import modules [inputs.home-manager.nixosModules.home-manager];
+import type { User } from pkg::fleet;
+
+pub module pkg::features::Accounts {
+  to Systems {
+    include [home-manager.nixosModules.home-manager];
   }
 
-  contribute Homes { home.stateVersion: "24.05" }
+  to Homes { home.stateVersion: "24.05" }
 }
 
-pub module pkg::features::Login {
-  contribute Systems params(user) { users.users[user.login]: { isNormalUser: true } }
+pub module pkg::features::Login params(user: User) to Systems {
+  users.users[user.login]: { isNormalUser: true },
 }

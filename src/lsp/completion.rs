@@ -237,6 +237,15 @@ impl Documents {
                 items.insert(b.name.to_owned(), (b.kind, String::new()));
             }
             if !is_type {
+                if let Some(owner) = crate::modules::package_root(path)
+                    && let Some(ctx) = self.contexts.borrow().get(owner)
+                {
+                    for (name, api) in &ctx.inputs {
+                        items
+                            .entry(name.clone())
+                            .or_insert((9, api.outputs.to_string()));
+                    }
+                }
                 items.entry("evalModulesWith".into()).or_insert((
                     FUNCTION,
                     "Check and evaluate a module list with a locked evaluator".into(),
@@ -257,7 +266,18 @@ impl Documents {
             let words: &[&str] = if is_type {
                 parser::BUILTIN_TYPES
             } else {
-                &["let", "if", "match", "import", "true", "false", "null"]
+                &[
+                    "let",
+                    "if",
+                    "match",
+                    "import",
+                    "include",
+                    "namespace",
+                    "to",
+                    "true",
+                    "false",
+                    "null",
+                ]
             };
             for name in words {
                 items

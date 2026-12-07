@@ -1,19 +1,22 @@
-struct User { userName: String, entrypoint: Module }
-struct Host { users: Attrs<User>, label: String }
+struct User { userName: str, entrypoint: Module }
+struct Host { users: Attrs<User>, label: str }
 
-module Radio {
-  contribute Systems params(host) {
+module RadioHost params(host: Host) {
+  contribute Systems {
     options: { devices: Opt::new(Strings {}), systemLabel: Opt::new(Str {}) },
     config: { devices: ["rtl-sdr"], systemLabel: host.label },
   }
-  contribute Homes params(user) {
+}
+
+module RadioHome params(user: User) {
+  contribute Homes {
     options: { radioUser: Opt::new(Str {}) },
     config: { radioUser: user.userName },
   }
 }
 
 module Personal {
-  import modules [Guest, Radio];
+  import modules [Guest, RadioHost, RadioHome];
 }
 
 module Common {

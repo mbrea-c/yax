@@ -8,6 +8,7 @@ mod parser;
 mod prepare;
 mod project;
 mod semantic;
+mod stdlib;
 mod syntax;
 
 use clap::{CommandFactory, Parser, Subcommand};
@@ -170,7 +171,8 @@ fn fmt_files(files: &[PathBuf], check: bool, width: usize) -> CliResult<()> {
         } else {
             source = fs::read_to_string(input(file)?).map_err(|e| format!("{name}: {e}"))?
         }
-        let formatted = format::format(&source, width).map_err(|e| {
+        let path = (file != stdin).then(|| absolute(file));
+        let formatted = format::format(&source, width, path.as_deref()).map_err(|e| {
             let (line, col) = project::position(&source, e.span.start);
             format!("{name}:{}:{}: {}", line + 1, col + 1, e.message)
         })?;

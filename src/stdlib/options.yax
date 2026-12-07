@@ -1,0 +1,67 @@
+pub interface OptionPolicy<Write, Read> {
+  check(self, value: any): bool,
+  merge(self, path: List<str>, values: List<Write>): Write,
+  apply(self, value: Write): Read,
+}
+
+pub struct Opt { policy: any }
+
+# Use the Nix module type corresponding to T, including its native merge.
+pub interface Value<T> {}
+
+pub struct Str {}
+
+impl OptionPolicy<str, str> for Str {
+  check(self, value) = builtins.isString(value),
+  merge(self, path, values) =
+    let first = builtins.head(values);
+    in if builtins.all(v => v == first, values) then first
+       else builtins.throw("Conflicting definitions of " + builtins.concatStringsSep(".", path)),
+  apply(self, value) = value,
+}
+
+pub struct Lines {}
+
+impl OptionPolicy<str, str> for Lines {
+  check(self, value) = builtins.isString(value),
+  merge(self, path, values) = builtins.concatStringsSep("\n", values),
+  apply(self, value) = value,
+}
+
+pub struct Strings {}
+
+impl OptionPolicy<List<str>, List<str>> for Strings {
+  check(self, value) = if builtins.isList(value) then builtins.all(builtins.isString, value) else false,
+  merge(self, path, values) = builtins.concatLists(values),
+  apply(self, value) = value,
+}
+
+pub struct JoinedLines {}
+
+impl OptionPolicy<List<str>, str> for JoinedLines {
+  check(self, value) = if builtins.isList(value) then builtins.all(builtins.isString, value) else false,
+  merge(self, path, values) = builtins.concatLists(values),
+  apply(self, value) = builtins.concatStringsSep("\n", value),
+}
+
+pub struct Boolean {}
+
+impl OptionPolicy<bool, bool> for Boolean {
+  check(self, value) = builtins.isBool(value),
+  merge(self, path, values) =
+    let first = builtins.head(values);
+    in if builtins.all(v => v == first, values) then first
+       else builtins.throw("Conflicting definitions of " + builtins.concatStringsSep(".", path)),
+  apply(self, value) = value,
+}
+
+pub struct Integer {}
+
+impl OptionPolicy<int, int> for Integer {
+  check(self, value) = builtins.isInt(value),
+  merge(self, path, values) =
+    let first = builtins.head(values);
+    in if builtins.all(v => v == first, values) then first
+       else builtins.throw("Conflicting definitions of " + builtins.concatStringsSep(".", path)),
+  apply(self, value) = value,
+}

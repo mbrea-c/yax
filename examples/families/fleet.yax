@@ -1,16 +1,18 @@
-struct User {
-  login: String,
-  manageHome: Bool,
+import type { Value } from input::std::options;
+
+pub struct User {
+  login: str,
+  manageHome: bool,
   entrypoint: Module,
 }
 
 struct Host {
-  hostName: String,
+  hostName: str,
   users: List<User>,
 }
 
-pub module Fleet({ config, inputs, ... }) {
-  import modules [pkg::features::Accounts];
+pub module Fleet({ config, ... }) {
+  include [pkg::features::Accounts];
 
   param(host: Host)
     from config.inventory;
@@ -20,22 +22,22 @@ pub module Fleet({ config, inputs, ... }) {
     from host.users
     entrypoint user.entrypoint;
 
-  family Systems
-    requires { host }
-    at systems[host.hostName]
-    using args => inputs.nixpkgs.lib.nixosSystem({
+  family Systems requires { host } {
+    path: systems[host.hostName],
+    evaluate: args => nixpkgs.lib.nixosSystem({
       system: "x86_64-linux",
       modules: args.modules,
-    });
+    }),
+  }
 
-  family Homes within Systems
-    requires { user }
-    when user.manageHome
-    at "home-manager".users[user.login];
+  family Homes in Systems requires { user } {
+    when: user.manageHome,
+    path: "home-manager".users[user.login],
+  }
 
   options: {
-    inventory: Opt::new(Value<List<Host>> {}),
-    systems: Opt::new(Value<Attrs<Dyn>> {}),
+    inventory: Value<List<Host>> {},
+    systems: Value<Attrs<any>> {},
   },
 
   config: {

@@ -1,0 +1,5 @@
+pub type List<T> = __list<T>;
+
+pub type Attrs<T> = __attrs<T>;
+
+pub interface Module<C> { config: C }

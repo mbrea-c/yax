@@ -1,0 +1,7 @@
+pub namespace prelude;
+
+pub namespace options;
+
+namespace collections;
+
+{ package.name: "std", outputs: _ => {} }

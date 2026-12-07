@@ -99,7 +99,7 @@ exit 1
         .map(|f| &f["params"]["value"]["kind"])
         .collect();
     assert_eq!(kinds, vec![&json!("begin"), &json!("end")]);
-    assert_eq!(frames.last().unwrap()["result"]["contents"]["value"], "Int");
+    assert_eq!(frames.last().unwrap()["result"]["contents"]["value"], "int");
     client.send(shutdown()[0].clone());
     client.until(|f| f["id"] == 50);
     client.send(shutdown()[1].clone());
@@ -229,10 +229,7 @@ evalModulesWith(import ./eval.nix, { modules: [Editor] })"#;
         json!({"line":0,"character":17}),
     ));
     let frames = client.until(|f| f["id"] == 1);
-    assert_eq!(
-        frames.last().unwrap()["result"]["contents"]["value"],
-        "String"
-    );
+    assert_eq!(frames.last().unwrap()["result"]["contents"]["value"], "str");
     assert_eq!(w.read("calls"), calls, "same evaluator query ran again");
     client.send(shutdown()[0].clone());
     client.until(|f| f["id"] == 50);
@@ -269,7 +266,7 @@ evalModulesWith(import ./eval.nix, { modules: [Editor] })"#;
         diagnostics(&client)[0]["message"]
             .as_str()
             .unwrap()
-            .contains("expects Bool")
+            .contains("expects bool")
     );
     assert!(w.read("calls").len() > calls.len());
     client.send(shutdown()[0].clone());

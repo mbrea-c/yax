@@ -1022,5 +1022,7 @@ fn scope_inputs(expr: &str, ctx: &crate::modules::Context) -> String {
         .map(|(name, root)| format!("{} = allInputs.{};", quote(name), quote(root)))
         .collect::<Vec<_>>()
         .join(" ");
-    format!("(let inputs = {{ {bindings} }}; in {expr})")
+    format!(
+        "(let inputs = {{ self = throw \"the package outputs are unavailable during option discovery\"; {bindings} }}; in {expr})"
+    )
 }

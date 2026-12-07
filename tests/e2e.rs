@@ -35,10 +35,10 @@ fn cli_help_version_and_usage_errors() {
 fn imports_keep_types_and_paths_when_output_moves() {
     let w = Workspace::new();
     w.write("data/settings.nix", "{ n = 10; }");
-    w.write("lib/add.yax", "(x: Int) => x + 1");
+    w.write("lib/add.yax", "(x: int) => x + 1");
     w.write("entry.yax","let f = import ./lib/add.yax; cfg = import ./data/settings.nix; in { value: f(cfg.n); file: ./data/settings.nix; }");
     fs::create_dir(w.0.join("out here")).unwrap();
-    assert!(ok(w.cli(&["check", "entry.yax"])).contains("value: Int"));
+    assert!(ok(w.cli(&["check", "entry.yax"])).contains("value: int"));
     ok(w.cli(&["compile", "entry.yax", "-o", "out here/result.nix"]));
     assert!(w.0.join("lib/add.nix").exists());
     assert_eq!(
@@ -48,13 +48,13 @@ fn imports_keep_types_and_paths_when_output_moves() {
         json!([11, 10])
     );
     w.write("entry.yax", r#"(import ./lib/add.yax)("wrong")"#);
-    fails(w.cli(&["check", "entry.yax"]), "expected Int, found String");
+    fails(w.cli(&["check", "entry.yax"]), "expected int, found str");
 }
 
 #[test]
 fn aliases_records_lists_and_lazy_boundary_checks() {
     let w = Workspace::new();
-    w.write("policy.yax","interface Config { ports: Ports; enabled: Bool; } type Ports = List<Int>; (cfg: dyn Config) => { inheritPorts: cfg.ports; enabled: cfg.enabled; }");
+    w.write("policy.yax","interface Config { ports: Ports; enabled: bool; } type Ports = List<int>; (cfg: dyn Config) => { inheritPorts: cfg.ports; enabled: cfg.enabled; }");
     ok(w.cli(&["compile", "policy.yax"]));
     let call =
         "(import ./policy.nix { ports = [ 22 false ]; enabled = true; extra = throw \"unused\"; })";
@@ -64,7 +64,7 @@ fn aliases_records_lists_and_lazy_boundary_checks() {
     );
     fails(
         w.nix(&format!("builtins.elemAt {call}.inheritPorts 1")),
-        "cfg.ports[]: expected Int",
+        "cfg.ports[]: expected int",
     );
     assert_eq!(
         w.eval("(import ./policy.nix { enabled = true; }).enabled"),
@@ -76,11 +76,11 @@ fn aliases_records_lists_and_lazy_boundary_checks() {
     );
     fails(w.nix("(import ./policy.nix 42).enabled"), "expected {");
     w.write("old.nix", "{ value = false; }");
-    w.write("entry.yax", "(import ./old.nix).value as Int");
+    w.write("entry.yax", "(import ./old.nix).value as int");
     ok(w.cli(&["compile", "entry.yax"]));
     fails(
         w.nix("import ./entry.nix"),
-        "entry.yax:1: cast: expected Int",
+        "entry.yax:1: cast: expected int",
     );
 }
 
@@ -89,15 +89,15 @@ fn untagged_unions_and_package_contracts_across_nix() {
     let w = Workspace::new();
     w.write(
         "api.yax",
-        r#"type Scalar = String | Bool | Int;
+        r#"type Scalar = str | bool | int;
         {
           scalar: (v: Scalar) => v,
           mixed: (xs: List<Scalar>) => xs,
-          homogeneous: (xs: List<String> | List<Int>) => xs,
-          optional: (xs: List<Int> | Bool) => xs,
-          item: (v: Package | Int) => v,
-          narrow: (v: Scalar) => v as String,
-          inc: (v: Int | Float) => v + 1,
+          homogeneous: (xs: List<str> | List<int>) => xs,
+          optional: (xs: List<int> | bool) => xs,
+          item: (v: Package | int) => v,
+          narrow: (v: Scalar) => v as str,
+          inc: (v: int | float) => v + 1,
           package: (v: Package) => v,
         }"#,
     );
@@ -109,7 +109,7 @@ fn untagged_unions_and_package_contracts_across_nix() {
     assert_eq!(w.eval(values), json!([true, ["s", 42], [1, 2], 3.5, "x"]));
     fails(
         w.nix("(import ./api.nix).homogeneous [1 true]"),
-        "expected List<String> | List<Int>",
+        "expected List<str> | List<int>",
     );
     assert_eq!(
         w.eval(r#"builtins.head ((import ./api.nix).optional [ 42 (throw "unused") ])"#),
@@ -119,10 +119,10 @@ fn untagged_unions_and_package_contracts_across_nix() {
         w.eval(r#"((import ./api.nix).item { type = "derivation"; }).type"#),
         json!("derivation")
     );
-    fails(w.nix("(import ./api.nix).narrow 42"), "expected String");
+    fails(w.nix("(import ./api.nix).narrow 42"), "expected str");
     fails(
         w.nix("(import ./api.nix).scalar {}"),
-        "expected String | Bool | Int",
+        "expected str | bool | int",
     );
     fails(w.nix("(import ./api.nix).package {}"), "expected Package");
     assert_eq!(
@@ -136,7 +136,7 @@ fn untagged_unions_and_package_contracts_across_nix() {
     w.write("client.yax", r#"(import ./api.yax).mixed(["s", 42, true])"#);
     ok(w.cli(&["compile", "client.yax"]));
     assert_eq!(w.eval("import ./client.nix"), json!(["s", 42, true]));
-    w.write("bad.yax", "(v: Int | String) => v + 1");
+    w.write("bad.yax", "(v: int | str) => v + 1");
     fails(w.cli(&["check", "bad.yax"]), "numeric addition");
 }
 
@@ -155,7 +155,7 @@ fn conditional_and_dynamic_addition_preserve_types() {
     );
     fails(
         w.nix(r#"import ./entry.nix { enabled = true; port = "20"; }"#),
-        "addition: expected Int",
+        "addition: expected int",
     );
 }
 
@@ -165,19 +165,19 @@ fn float_literals_addition_and_foreign_contracts() {
     w.write(
         "entry.yax",
         r#"{
-        neg: -0.125, whole: 1e2, total: (x: Float => x + 2)(2.5),
-        tiny: 1e-310, add: (x, y) => x + y, accept: x: Float => x,
+        neg: -0.125, whole: 1e2, total: (x: float => x + 2)(2.5),
+        tiny: 1e-310, add: (x, y) => x + y, accept: x: float => x,
     }"#,
     );
     ok(w.cli(&["compile", "entry.yax"]));
     assert_eq!(w.eval("let v = import ./entry.nix; in [v.neg (builtins.typeOf v.whole) v.total (v.tiny > 0) (v.add 1 2.5)]"),
                json!([-0.125, "float", 4.5, true, 3.5]));
-    fails(w.nix("(import ./entry.nix).accept 3"), "expected Float");
+    fails(w.nix("(import ./entry.nix).accept 3"), "expected float");
     for (body, msg) in [
         ("1e999", "float out of range"),
         ("1.5e-", "expected digits"),
-        ("(x: Float => x)(1)", "expected Float, found Int"),
-        ("false + 1.2", "expected Int or Float"),
+        ("(x: float => x)(1)", "expected float, found int"),
+        ("false + 1.2", "expected int or float"),
     ] {
         w.write("bad.yax", body);
         fails(w.cli(&["check", "bad.yax"]), msg);
@@ -216,11 +216,11 @@ fn native_operators_preserve_types_precedence_and_nix_path_context() {
     for (source, msg) in [
         ("[1] ++ [false]", "incompatible types"),
         ("[1] ++ 2", "expected a list"),
-        ("[1]:append([false])", "expected List<Int>"),
+        ("[1]:append([false])", "expected List<int>"),
         ("2:add(false)", "no overload"),
         ("1 == 2 != false", "parenthesize"),
         ("false + true", "cannot add"),
-        (r#""hi" + 2"#, "expected Int or Float"),
+        (r#""hi" + 2"#, "expected int or float"),
     ] {
         w.write("bad.yax", source);
         fails(w.cli(&["check", "bad.yax"]), msg);
@@ -236,7 +236,7 @@ fn filesystem_json_and_dictionary_methods_preserve_value_types() {
         r#"let
         file = ./data/file.json;
         entries = [{name: "a", value: 1}, {name: "a", value: 2}]:toAttrs();
-        grow = (attrs: Attrs<Int>) => attrs:mapAttrs((name, n) => n + 1);
+        grow = (attrs: Attrs<int>) => attrs:mapAttrs((name, n) => n + 1);
     in {
         kind: ./data:readDir().${file:baseNameOf()},
         value: file:readFile():fromJSON().n,
@@ -250,7 +250,7 @@ fn filesystem_json_and_dictionary_methods_preserve_value_types() {
         dynamic: x => x:baseNameOf(),
         bound: file:readFile,
         unbound: file::readFile,
-        checked: attrs: Attrs<Int> => attrs,
+        checked: attrs: Attrs<int> => attrs,
     }"#,
     );
     ok(w.cli(&["compile", "entry.yax"]));
@@ -262,20 +262,20 @@ fn filesystem_json_and_dictionary_methods_preserve_value_types() {
     );
     fails(
         w.nix("((import ./entry.nix).checked { bad = false; }).bad"),
-        "expected Int",
+        "expected int",
     );
     for (source, msg) in [
-        ("dict: Attrs<Dyn> => dict::keys", "known concrete receiver"),
+        ("dict: Attrs<any> => dict::keys", "known concrete receiver"),
         ("[1]:toAttrs()", "toAttrs expects"),
         ("[{name: 2, value: false}]:toAttrs()", "toAttrs expects"),
-        ("./data:readDir().a as Int", "expected Int, found String"),
+        ("./data:readDir().a as int", "expected int, found str"),
         (
-            "[{name: \"a\", value: 2}]:toAttrs().a as Bool",
-            "expected Bool, found Int",
+            "[{name: \"a\", value: 2}]:toAttrs().a as bool",
+            "expected bool, found int",
         ),
         ("false:readFile()", "method"),
         ("(x => x):toJSON()", "method"),
-        (r#""data":replaceStrings([1], [])"#, "List<String>"),
+        (r#""data":replaceStrings([1], [])"#, "List<str>"),
     ] {
         w.write("bad.yax", source);
         fails(w.cli(&["check", "bad.yax"]), msg);
@@ -285,7 +285,7 @@ fn filesystem_json_and_dictionary_methods_preserve_value_types() {
 #[test]
 fn computed_selections_parse_format_check_and_evaluate() {
     let w = Workspace::new();
-    let source = r#"let lookup = (den, system: String, host: String) => den.hosts.${system}.${host};
+    let source = r#"let lookup = (den, system: str, host: str) => den.hosts.${system}.${host};
         key = "ssh"; cfg = { hosts.dev.ssh: 22, "a.b": "ok" };
         in { port: lookup(cfg, "dev", key), dotted: cfg.${"a.b"},
              nested: "set ${cfg.${{ name: "a.b" }.name}}" }"#;
@@ -299,10 +299,10 @@ fn computed_selections_parse_format_check_and_evaluate() {
         json!({"port":22,"dotted":"ok","nested":"set ok"})
     );
     for (body, msg) in [
-        ("{a:1}.${42}", "expected String"),
+        ("{a:1}.${42}", "expected str"),
         ("{a:1}.${\"missing\"}", "unknown field missing"),
         ("42.${\"x\"}", "cannot select"),
-        ("(key: Int => {a:1}.${key})", "expected String"),
+        ("(key: int => {a:1}.${key})", "expected str"),
     ] {
         w.write("bad.yax", body);
         fails(w.cli(&["check", "bad.yax"]), msg);
@@ -316,8 +316,8 @@ fn explicit_record_fields_require_colons() {
         "{ n = 42; }",
         r#"{ outer: { "inner" = 42 } }"#,
         "{ den.default = {} }",
-        "struct Host { port: Int } Host { port = 22 }",
-        "enum E { V { n: Int } } E::V { n = 42 }",
+        "struct Host { port: int } Host { port = 22 }",
+        "enum E { V { n: int } } E::V { n = 42 }",
         r#""${{ n = "text" }.n}""#,
     ] {
         w.write("entry.yax", source);
@@ -338,32 +338,32 @@ fn diagnostics_cover_parse_names_types_fields_and_cycles() {
     for (source, error) in [
         ("type A = Missing; true", "unknown type Missing"),
         ("type A = B; type B = A; 1", "cyclic type alias"),
-        ("type Int = Bool; 1", "duplicate type"),
-        ("(a: {x: Int, x: Bool}) => a", "duplicate field"),
+        ("type int = bool; 1", "duplicate type"),
+        ("(a: {x: int, x: bool}) => a", "duplicate field"),
         (
-            "type Host = { port: Int }; 1",
+            "type Host = { port: int }; 1",
             "declare record fields in an interface",
         ),
         (
-            "type Hosts = List<{ port: Int }>; 1",
+            "type Hosts = List<{ port: int }>; 1",
             "declare record fields in an interface",
         ),
         (
-            "interface A {} type B = A & { port: Int }; 1",
+            "interface A {} type B = A & { port: int }; 1",
             "declare record fields in an interface",
         ),
         ("{ a.b: 1, a: {} }", "conflicting attribute"),
         ("{ a: {}, a.b: 1 }", "conflicting attribute"),
-        ("(x: { a: Int }) => x.missing", "unknown field missing"),
+        ("(x: { a: int }) => x.missing", "unknown field missing"),
         (
-            "((x: { a: Int }) => x.a)({ a: true; })",
-            "field a: expected Int, found Bool",
+            "((x: { a: int }) => x.a)({ a: true; })",
+            "field a: expected int, found bool",
         ),
         ("[42, true]", "incompatible types"),
-        ("if 0 then 1 else 2", "expected Bool"),
-        ("1(2)", "cannot call Int"),
+        ("if 0 then 1 else 2", "expected bool"),
+        ("1(2)", "cannot call int"),
         ("true.x", "cannot select"),
-        ("1 as String", "expected String"),
+        ("1 as str", "expected str"),
         ("let x = 1; in\n bad", "entry.yax:2:2: unknown variable"),
         ("{ unfinished: true next: 1 }", "expected ',' or '}'"),
         ("import ./missing.nix", "missing Nix import"),
@@ -409,7 +409,7 @@ fn literals_quoted_keys_shadowing_and_nested_lambdas_survive_nix() {
     let w = Workspace::new();
     w.write(
         "entry.yax",
-        r#"let x = base + 1; base = 1; f = (raw: Int) => (v: Int) => raw + v; in {
+        r#"let x = base + 1; base = 1; f = (raw: int) => (v: int) => raw + v; in {
         "if".value: f(x)(20); text: "\${literal}\\\"\n🦊"; min: -9223372036854775808;
     }"#,
     );
@@ -423,11 +423,11 @@ fn literals_quoted_keys_shadowing_and_nested_lambdas_survive_nix() {
 #[test]
 fn grouped_parameters_and_arguments_preserve_partial_application() {
     let w = Workspace::new();
-    w.write("entry.yax", "let add = (x: Int, y: Int, z: Int,) => x + y + z; inc = add(1, 2); in [add(10, 20, 12,), inc(39), add(1)(2)(39)]");
+    w.write("entry.yax", "let add = (x: int, y: int, z: int,) => x + y + z; inc = add(1, 2); in [add(10, 20, 12,), inc(39), add(1)(2)(39)]");
     ok(w.cli(&["compile", "entry.yax"]));
     assert_eq!(w.eval("import ./entry.nix"), json!([42, 42, 42]));
-    w.write("entry.yax", "((x, y: Int) => y)(0, true)");
-    fails(w.cli(&["check", "entry.yax"]), "expected Int, found Bool");
+    w.write("entry.yax", "((x, y: int) => y)(0, true)");
+    fails(w.cli(&["check", "entry.yax"]), "expected int, found bool");
     w.write("entry.yax", "(x, x) => x");
     fails(w.cli(&["check", "entry.yax"]), "duplicate parameter x");
 }
@@ -471,8 +471,8 @@ fn formatting_wraps_calls_lambdas_and_lists_at_the_requested_display_width() {
 #[test]
 fn formatter_separates_top_level_items_by_one_blank_line() {
     let w = Workspace::new();
-    let source = "type Port=Int;interface Host{port:Port;} # host\n\n\n# Configuration\nlet a=1;b=2;in{x:a;y:b;}";
-    let expected = "type Port = Int;\n\ninterface Host {\n  port: Port,\n} # host\n\n# Configuration\nlet\n  a = 1;\n  b = 2;\nin {\n  x: a,\n  y: b,\n}\n";
+    let source = "type Port=int;interface Host{port:Port;} # host\n\n\n# Configuration\nlet a=1;b=2;in{x:a;y:b;}";
+    let expected = "type Port = int;\n\ninterface Host {\n  port: Port,\n} # host\n\n# Configuration\nlet\n  a = 1;\n  b = 2;\nin {\n  x: a,\n  y: b,\n}\n";
     for input in [source, expected] {
         assert_eq!(ok(w.stdin(&["fmt", "-"], input.as_bytes())), expected);
     }
@@ -481,7 +481,7 @@ fn formatter_separates_top_level_items_by_one_blank_line() {
 #[test]
 fn formatting_is_idempotent_preserves_comments_and_meaning() {
     let w = Workspace::new();
-    let src = "interface Opt{ n:Int; } # options\nlet f=(x:dyn Opt)=>x.n+1;in{# kept\nanswer:f({n:41;});}";
+    let src = "interface Opt{ n:int; } # options\nlet f=(x:dyn Opt)=>x.n+1;in{# kept\nanswer:f({n:41;});}";
     w.write("entry.yax", src);
     fails(w.cli(&["fmt", "--check", "entry.yax"]), "needs formatting");
     let expected = ok(w.stdin(&["fmt", "-"], src.as_bytes()));
@@ -502,7 +502,7 @@ fn let_bindings_see_forward_references_and_respect_nested_scopes() {
     let w = Workspace::new();
     w.write(
         "entry.yax",
-        "let x = f(1); f = (x: Int) => x + y; y = let x = z; z = 40; in x + 1; in x",
+        "let x = f(1); f = (x: int) => x + y; y = let x = z; z = 40; in x + 1; in x",
     );
     ok(w.cli(&["compile", "entry.yax"]));
     assert_eq!(w.eval("import ./entry.nix"), json!(42));
@@ -571,7 +571,7 @@ fn published_examples_interoperate_in_all_three_directions_offline() {
 #[test]
 fn pattern_defaults_whole_argument_and_reflection_match_nix() {
     let w = Workspace::new();
-    w.write("module.yax", r#"let x = 5; in (args@{ yax_x, yaxBody, yaxArgs, builtins, y: Int ? z + x, z: Int ? 2, ... }) =>
+    w.write("module.yax", r#"let x = 5; in (args@{ yax_x, yaxBody, yaxArgs, builtins, y: int ? z + x, z: int ? 2, ... }) =>
         { value: y; args: args; }"#);
     ok(w.cli(&["compile", "module.yax"]));
     assert_eq!(
@@ -590,7 +590,7 @@ fn pattern_defaults_whole_argument_and_reflection_match_nix() {
     for path in ["value", "args.y"] {
         fails(
             w.nix(&format!("{apply} (f (a // {{y=true;}})).{path}")),
-            "y: expected Int",
+            "y: expected int",
         );
     }
     assert_eq!(
@@ -605,7 +605,7 @@ fn nix_callers_get_the_same_check_through_a_required_field_or_its_alias() {
     let w = Workspace::new();
     w.write(
         "port.yax",
-        "args@{ port: Int } => { direct: port; aliased: args.port; }",
+        "args@{ port: int } => { direct: port; aliased: args.port; }",
     );
     ok(w.cli(&["compile", "port.yax"]));
     assert_eq!(
@@ -617,7 +617,7 @@ fn nix_callers_get_the_same_check_through_a_required_field_or_its_alias() {
             w.nix(&format!(
                 r#"(import ./port.nix {{ port = "oops"; }}).{field}"#
             )),
-            "port.yax:1: port: expected Int",
+            "port.yax:1: port: expected int",
         );
     }
 }
@@ -625,7 +625,7 @@ fn nix_callers_get_the_same_check_through_a_required_field_or_its_alias() {
 #[test]
 fn pattern_contract_survives_yax_import_and_partial_application() {
     let w = Workspace::new();
-    w.write("add.yax", "(n: Int, { x: Int, y: Int ? n }) => x + y");
+    w.write("add.yax", "(n: int, { x: int, y: int ? n }) => x + y");
     w.write(
         "entry.yax",
         "let f = (import ./add.yax)(40); in f({ x:2; })",
@@ -650,7 +650,7 @@ fn pattern_contract_survives_yax_import_and_partial_application() {
         ("(a@{ a }) => a", "duplicate parameter"),
         ("({ x, x }) => x", "duplicate parameter"),
         ("({ x }, x) => x", "duplicate parameter"),
-        ("({ x: Int ? false }) => x", "expected Int"),
+        ("({ x: int ? false }) => x", "expected int"),
         ("({ with }) => 0", "reserved Nix"),
         ("({ ..., x }) => x", "expected '}'"),
     ] {
@@ -687,7 +687,7 @@ fn search_paths_use_nix_lookup_scope_and_keep_ambient_resolution_lazy() {
         "entry.yax",
         r#"let
       answer = <kiln/amethyst>;
-      __findFile = (scope: Int, key: String) => { n:scope; name:key; };
+      __findFile = (scope: int, key: str) => { n:scope; name:key; };
       __nixPath = 42;
       module = ({ __findFile, ... }) => <other>;
     in { result:answer; injected:module({ __findFile:(ignored,key)=>key; }); }"#,
@@ -720,7 +720,7 @@ fn patterns_and_search_paths_round_trip_through_the_formatter() {
         "{ __findFile, ... } => [<kiln/amethyst>]\n"
     );
     let src =
-        "({firstArgument:List\n<List<Int>>, # typed\nsecondArgument?firstArgument,...}@args)=>args";
+        "({firstArgument:List\n<List<int>>, # typed\nsecondArgument?firstArgument,...}@args)=>args";
     let args = ["fmt", "--max-width", "32", "-"];
     let formatted = ok(w.stdin(&args, src.as_bytes()));
     assert!(formatted.lines().all(|l| l.len() <= 32), "{formatted}");
@@ -736,7 +736,7 @@ fn flake_outputs_remain_reflectable_when_an_input_shadows_nix_builtins() {
     fs::create_dir(w.0.join("out")).unwrap();
     w.write(
         "flake.yax",
-        "{ outputs:({ self, builtins, ... }) => { value:(builtins.value as Int) + 1; }; }",
+        "{ outputs:({ self, builtins, ... }) => { value:(builtins.value as int) + 1; }; }",
     );
     ok(w.cli(&["compile", "-o", "out/flake.nix", "flake.yax"]));
     let f = "(import ./out/flake.nix).outputs";
@@ -766,22 +766,22 @@ fn bare_parameters_have_the_same_application_and_nix_pattern_semantics() {
     w.write(
         "entry.yax",
         r#"
-        interface A { x: Int; }
-        interface B { y: Int; }
+        interface A { x: int; }
+        interface B { y: int; }
         let
           map = import ./map.nix;
-          add = x: Int => y: Int => x + y;
+          add = x: int => y: int => x + y;
           both = pair: dyn A & dyn B => pair.x + pair.y;
-          select = r: { xs: List<Int> } => r.xs;
+          select = r: { xs: List<int> } => r.xs;
           f = all@{ x, bump ? n => n + 1, ... } => bump(all.x);
-          g = { x: Int, ... }@all => all.x + x;
-          host = { port(self, n: Int): Int = 20 + n; };
+          g = { x: int, ... }@all => all.x + x;
+          host = { port(self, n: int): int = 20 + n; };
         in {
           mapped: map(n => add(1)(n), select({ xs:[1, 2]; }));
           typed: both({ x:19; y:23; });
-          direct: (n: Int => n + 1)(41);
+          direct: (n: int => n + 1)(41);
           bound: (host:port)(22);
-          method: (if true then host:port else n: Int => n)(2);
+          method: (if true then host:port else n: int => n)(2);
           defaults: f({ x:41; });
           aliases: g({ x:21; });
           f: f;
@@ -790,8 +790,8 @@ fn bare_parameters_have_the_same_application_and_nix_pattern_semantics() {
     ok(w.cli(&["compile", "entry.yax"]));
     assert_eq!(w.eval("let e=import ./entry.nix; in [e.mapped e.typed e.direct e.bound e.method e.defaults e.aliases (builtins.functionArgs e.f)]"),
         json!([[2,3],42,42,42,22,42,42,{"x":false,"bump":true}]));
-    w.write("bad.yax", "(port: Int => port)(true)");
-    fails(w.cli(&["check", "bad.yax"]), "expected Int, found Bool");
+    w.write("bad.yax", "(port: int => port)(true)");
+    fails(w.cli(&["check", "bad.yax"]), "expected int, found bool");
     w.write("bad.yax", "x, y => x + y");
     fails(w.cli(&["check", "bad.yax"]), "expected end of file");
 }
@@ -813,13 +813,13 @@ fn formatting_removes_redundant_lambda_delimiters() {
         ("f(xs, (x => x))", "f(xs, x => x)"),
         ("f((<T>(x: T) => x))", "f(<T>(x: T) => x)"),
         ("f((x => x)(42))", "f((x => x)(42))"),
-        ("f((x => x) as Dyn)", "f((x => x) as Dyn)"),
+        ("f((x => x) as any)", "f((x => x) as any)"),
     ] {
         let formatted = fmt(input);
         assert_eq!(formatted, format!("{expected}\n"));
         assert_eq!(fmt(&formatted), formatted);
     }
-    let commented = "( # before\n x: Int # type\n , # trailing\n ) # head\n => x";
+    let commented = "( # before\n x: int # type\n , # trailing\n ) # head\n => x";
     let formatted = fmt(commented);
     assert_eq!(fmt(&formatted), formatted);
     for comment in ["# before", "# type", "# trailing", "# head"] {
@@ -920,9 +920,9 @@ fn single_field_attribute_sets_fit_in_bindings_and_calls() {
         ),
         ("Host {port:2;}", "120", "Host { port: 2 }\n"),
         (
-            "{ f(self): Int = 3; }",
+            "{ f(self): int = 3; }",
             "120",
-            "{\n  f(self): Int = 3,\n}\n",
+            "{\n  f(self): int = 3,\n}\n",
         ),
         ("[1,{x:1;}]", "10", "[\n  1,\n  {\n    x: 1,\n  },\n]\n"),
         ("{x:\"界\";}", "11", "{ x: \"界\" }\n"),
@@ -962,8 +962,8 @@ fn string_interpolation_preserves_scope_escapes_and_nix_context() {
         json!(["hello Yax!", ["${name}", "$${name}", "$Yax"], "echo ${HOME}\necho \"Yax\"\n", "Yax", true, true]));
     for (source, diagnostic) in [
         (r#""${unknown}""#, "unknown variable unknown"),
-        (r#""${42}""#, "cannot interpolate Int"),
-        (r#""${true}""#, "cannot interpolate Bool"),
+        (r#""${42}""#, "cannot interpolate int"),
+        (r#""${true}""#, "cannot interpolate bool"),
         (r#""${{ outPath: 42; }}""#, "cannot interpolate"),
         (r#""${{ __toString: true; }}""#, "cannot interpolate"),
         (r#"let a="${a}"; in a"#, "recursive let binding"),

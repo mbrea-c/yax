@@ -20,6 +20,10 @@
               fileset = lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./tests ./examples ];
             };
             cargoLock.lockFile = ./Cargo.lock;
+            postInstall = ''
+              mkdir -p "$out/share/yax/std"
+              cp src/stdlib/*.yax "$out/share/yax/std/"
+            '';
             nativeCheckInputs = [ pkgs.nix pkgs.git ];
             preCheck = ''
               export NIX_REMOTE="local?root=$TMPDIR/test-store"
@@ -95,6 +99,8 @@
             yax compile "$TMPDIR/freeform.yax"
             cp ${./tests/fixtures/family-args.yax} "$TMPDIR/family-args.yax"
             yax compile "$TMPDIR/family-args.yax"
+            cp ${./tests/fixtures/routed-arguments.yax} "$TMPDIR/routed-arguments.yax"
+            yax compile "$TMPDIR/routed-arguments.yax"
             cp ${./tests/fixtures/entrypoints.yax} "$TMPDIR/entrypoints.yax"
             yax compile "$TMPDIR/entrypoints.yax"
             cp ${./tests/fixtures/row-parameters.yax} "$TMPDIR/rows.yax"
@@ -113,6 +119,10 @@
                   specialArgs.pkgs = import ${nixpkgs} { system = "${system}"; };
                   modules = [ (import (builtins.getEnv "TMPDIR" + "/freeform.nix")) ];
                 }).config;
+                routedArgs = (lib.evalModules {
+                  specialArgs.profilePrefix = "user:";
+                  modules = [ (import (builtins.getEnv "TMPDIR" + "/routed-arguments.nix")) ];
+                }).config.homes;
                 separateArgs = (lib.evalModules { modules = [ (import (builtins.getEnv "TMPDIR" + "/family-args.nix")) ]; }).config.homes;
                 selected = (lib.evalModules { modules = [
                   (import (builtins.getEnv "TMPDIR" + "/entrypoints.nix"))
@@ -146,6 +156,7 @@
               assert !selected.nixframe.homes.manuel.familyParamsLeaked;
               assert freeform.settings.theme.palette == [ "grey" null { bold = true; } [ 2 ] ];
               assert freeform.theme.contrast == 1.25 && freeform.enable;
+              assert routedArgs.alice.message == "user:alice!";
               assert separateArgs.alice == { native = "module arg"; row = 42; };
               assert selected.nixframe.homes.other.radioUser == "other";
               assert selected.nixframe.homes.guest == { login = "guest"; tools = [ "git" ]; };
@@ -163,6 +174,37 @@
               assert policies.config.homes.alice.greeting == "Alice";
               assert policies.config.rendered == "hello\nworld";
               true
+            ' > "$out"
+          '';
+          home-manager-policy = pkgs.runCommand "check-yax-home-manager-policy" {
+            nativeBuildInputs = [ packages.yax pkgs.nix pkgs.git ];
+          } ''
+            export HOME="$TMPDIR" XDG_CACHE_HOME="$TMPDIR/cache" NIX_REMOTE="local?root=$TMPDIR/test-store"
+            nix-store --init
+            cp -r ${./examples}/. "$TMPDIR/examples"
+            chmod -R u+w "$TMPDIR/examples"
+            yax export "$TMPDIR/examples/policy-consumer" -o "$TMPDIR/export"
+            nix-instantiate --eval --strict --expr '
+              let
+                pkgs = import ${nixpkgs} { system = "${system}"; };
+                inherit (pkgs) lib;
+                consumer = (import (builtins.getEnv "TMPDIR" + "/export/flake.nix")).outputs { self = {}; };
+                home = import ${pkgs.home-manager.src}/modules {
+                  inherit pkgs;
+                  configuration = {
+                    imports = [
+                      consumer.homeManagerModules.default
+                      { editor.notes = lib.mkAfter "two"; }
+                      { editor.notes = lib.mkBefore "one"; }
+                      { editor.notes = lib.mkDefault "overridden"; }
+                      { editor.notes = lib.mkIf false "disabled"; }
+                    ];
+                    home = { username = "test"; homeDirectory = "/home/test"; stateVersion = "24.05"; };
+                  };
+                };
+              in assert consumer.plain == "one\n\ntwo";
+                 assert home.config.editor.notes == consumer.plain;
+                 true
             ' > "$out"
           '';
           neovim-yax = pkgs.runCommand "check-neovim-yax" { } ''

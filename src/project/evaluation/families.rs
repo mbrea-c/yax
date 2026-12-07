@@ -13,6 +13,7 @@ pub(super) struct FamilyInstance {
     scopes: BTreeSet<String>,
     row_groups: Vec<Vec<BTreeSet<Node>>>,
     row_params: BTreeMap<Node, Types>,
+    lexical_modules: BTreeMap<Node, Types>,
 }
 
 #[derive(Clone, Default)]
@@ -144,6 +145,9 @@ impl Project<'_> {
                                 ),
                             ));
                             }
+                            if neutral {
+                                family.lexical_modules.insert(n.clone(), available.clone());
+                            }
                             if active {
                                 nodes.insert(n.clone());
                                 family.row_params.insert(n.clone(), available);
@@ -165,6 +169,7 @@ impl Project<'_> {
                                 };
                                 report(&n, name, declaration);
                                 if !active
+                                    && !neutral
                                     && name.name == family.name
                                     && let Some(capture) = f.contribution_captures[body]
                                         .iter()
@@ -392,6 +397,7 @@ impl Project<'_> {
                             scopes: Default::default(),
                             row_groups: Vec::new(),
                             row_params: BTreeMap::new(),
+                            lexical_modules: BTreeMap::new(),
                         },
                     )
                     .is_some()
@@ -582,6 +588,27 @@ impl Project<'_> {
         prefix: &[String],
     ) -> Result<(), Diagnostic> {
         let roots = self.resolve_families(instance, &mut |_, _, _| {})?;
+        // Row entrypoints run in the evaluator declaring the inventory. Their
+        // routed bodies are specialized independently in the destination below.
+        let mut pending: Vec<_> = roots.iter().collect();
+        while let Some(family) = pending.pop() {
+            pending.extend(&family.children);
+            let args = instance
+                .modules
+                .iter()
+                .find(|(n, _)| *n == family.origin)
+                .and_then(|(_, a)| a.clone());
+            for (node, params) in &family.lexical_modules {
+                instance.member_params.insert(node.clone(), params.clone());
+                instance
+                    .reads
+                    .extend(self.facts[node].reads.iter().cloned());
+                let member = (node.clone(), args.clone());
+                if !instance.modules.contains(&member) {
+                    instance.modules.push(member);
+                }
+            }
+        }
         instance.families.extend(roots);
         self.collect_foreign_schema(instance, prefix)?;
         let mut destinations = BTreeSet::new();

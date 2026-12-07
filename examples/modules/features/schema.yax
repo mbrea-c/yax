@@ -1,7 +1,9 @@
+import type { Strings } from input::std::options;
+
 pub module pkg::schema::Homes {
   options: {
     homes: Opt::new(AttrsOfSubmodules {}),
-    tools: Opt::new(Strings {}),
+    tools: Strings {},
   },
 }
 

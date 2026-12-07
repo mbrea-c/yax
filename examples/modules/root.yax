@@ -1,9 +1,9 @@
-interface ProjectArgs extends Module<Dyn> {
-  lib: Dyn,
+interface ProjectArgs extends Module<any> {
+  lib: any,
 }
 
 pub module Configuration({ ... }: ProjectArgs) {
-  import modules [pkg::schema::Homes];
+  include [pkg::schema::Homes];
 
-  import modules from pkg::features::machine;
+  include from pkg::features::machine;
 }

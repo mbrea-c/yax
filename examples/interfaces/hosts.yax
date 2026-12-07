@@ -1,13 +1,13 @@
 interface HasPort {
-  port: Int,
+  port: int,
 }
 
 interface PortRange extends HasPort {
-  portAt(self, offset: Int): Int = self.port + offset,
+  portAt(self, offset: int): int = self.port + offset,
 }
 
 interface Named {
-  name: String,
+  name: str,
 }
 
 interface Service extends Named, PortRange {}
@@ -17,7 +17,7 @@ let
     name: "ssh",
     port: 22,
   };
-  webAt = port: Int => Service {
+  webAt = port: int => Service {
     name: "web",
     port: port,
     portAt(self, offset) = self.port + offset + 1000,

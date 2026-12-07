@@ -31,7 +31,7 @@ fn generic_functions_and_record_methods_survive_import_and_extraction() {
     w.write(
         "entry.yax",
         r#"let lib=import ./lib.yax; pick=lib:choose; other=lib::choose; in {
-        names: lib.singleton("hi"), ints:lib.singleton<Int>(2), a:pick(1,2), b:pick(false,true),
+        names: lib.singleton("hi"), ints:lib.singleton<int>(2), a:pick(1,2), b:pick(false,true),
         c:other(lib,"left","right"),
     }"#,
     );
@@ -57,7 +57,7 @@ fn list_and_attrset_builtins_typecheck_chain_and_dispatch() {
         keep=xs:filter(x=>x.keep):map(x=>x.v);
         map=keep:map;
         attrs={a:1,b:2};
-        custom={keys(self):String="mine"};
+        custom={keys(self):str="mine"};
         foreign=import ./foreign.nix;
     in {
         ints:map(x=>x+1), strings:map(x=>"s"), total:keep:fold(10,(sum,n)=>sum+n),
@@ -80,24 +80,24 @@ fn invalid_generic_programs_fail_at_check_time() {
     for (source, error) in [
         (
             "interface Theme<T>{a:T,b:T} Theme{a:1,b:false}",
-            "expected Int",
+            "expected int",
         ),
-        ("interface Theme<T>{a:T} Theme<String>{a:1}", "expected"),
+        ("interface Theme<T>{a:T} Theme<str>{a:1}", "expected"),
         (
-            "interface Theme<T>{a:T} Theme<Int,String>{a:1}",
+            "interface Theme<T>{a:T} Theme<int,str>{a:1}",
             "expected 1 type arguments",
         ),
         (
             "interface Theme<T>{a:T} x: dyn Theme => x",
             "missing type arguments",
         ),
-        ("interface A { dup<T>(self,x:T):T=x+1 } 1", "expected Int"),
-        ("let id=<T>(x:T)=>x; in id<Int>(true)", "expected Int"),
+        ("interface A { dup<T>(self,x:T):T=x+1 } 1", "expected int"),
+        ("let id=<T>(x:T)=>x; in id<int>(true)", "expected int"),
         ("[{red:1}]:map(c=>c.reed)", "unknown field reed"),
         ("[1]:filter(x=>x+1)", "expected"),
         ("[1]:fold(0,(a,b)=>true)", "expected"),
         (
-            "interface A { f<T>(self,x:T):T } A { f(self,x:Int):Int=x }",
+            "interface A { f<T>(self,x:T):T } A { f(self,x:int):int=x }",
             "incompatible signature",
         ),
     ] {
@@ -112,8 +112,8 @@ fn specialized_inheritance_overrides_and_polymorphic_callbacks() {
         "entry.yax",
         r#"
         interface Theme<T> { a:T, pick(self):T=self.a }
-        interface Named<T> extends Theme<T> { name:String }
-        interface Fixed extends Named<Int> {}
+        interface Named<T> extends Theme<T> { name:str }
+        interface Fixed extends Named<int> {}
         interface Choose { f<T>(self,x:T):T }
         interface Also { f<U>(self,x:U):U }
         interface Both extends Choose, Also {}
@@ -141,18 +141,18 @@ fn generic_contracts_check_dynamic_nix_values_when_forced() {
     let w = Workspace::new();
     w.write("wrong.nix", r#"{ __methods.id = self: x: false; }"#);
     w.write("entry.yax",r#"interface A { id<T>(self,x:T):T }
-        let a=import ./wrong.nix as dyn A; in { lazy:42, inferred:a:id(7), explicit:(a:id<String>)("ok") }"#);
+        let a=import ./wrong.nix as dyn A; in { lazy:42, inferred:a:id(7), explicit:(a:id<str>)("ok") }"#);
     ok(w.cli(&["compile", "entry.yax"]));
     assert_eq!(w.eval("(import ./entry.nix).lazy"), json!(42));
-    fails(w.nix("(import ./entry.nix).inferred"), "expected Int");
-    fails(w.nix("(import ./entry.nix).explicit"), "expected String");
+    fails(w.nix("(import ./entry.nix).inferred"), "expected int");
+    fails(w.nix("(import ./entry.nix).explicit"), "expected str");
 }
 #[test]
 fn specialized_named_functions_preserve_nix_formals() {
     let w = Workspace::new();
     w.write(
         "entry.yax",
-        "let f=<T>({builtins:T, yaxCheckedCall:T ? builtins,...})=>yaxCheckedCall; in f<Int>",
+        "let f=<T>({builtins:T, yaxCheckedCall:T ? builtins,...})=>yaxCheckedCall; in f<int>",
     );
     ok(w.cli(&["compile", "entry.yax"]));
     assert_eq!(
@@ -162,7 +162,7 @@ fn specialized_named_functions_preserve_nix_formals() {
     assert_eq!(w.eval("import ./entry.nix { builtins=42; }"), json!(42));
     fails(
         w.nix("import ./entry.nix { builtins=false; }"),
-        "expected Int",
+        "expected int",
     );
 }
 #[test]
@@ -171,7 +171,7 @@ fn open_records_accept_hidden_fields_and_custom_collection_methods() {
     w.write(
         "entry.yax",
         r#"
-        interface Visible { a:Int }
+        interface Visible { a:int }
         let
           values=x:dyn Visible=>x:values();
           keys=x:dyn Visible=>x:keys();

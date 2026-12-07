@@ -10,7 +10,7 @@ fn matches_compile_to_lazy_nix_over_a_public_tag() {
     );
     let src = r#"enum Target {
   Local,
-  Ssh { host: String, port: Int },
+  Ssh { host: str, port: int },
 }
 let
   host = "builder";
@@ -42,7 +42,7 @@ in {
     w.write("foreign.nix", r#"{ __tag = "Typo"; }"#);
     w.write(
         "entry.yax",
-        "enum Target { Local, Ssh { port: Int } } match ((import ./foreign.nix) as Target) { _ => 1 }",
+        "enum Target { Local, Ssh { port: int } } match ((import ./foreign.nix) as Target) { _ => 1 }",
     );
     ok(w.cli(&["compile", "entry.yax"]));
     assert_eq!(
@@ -76,7 +76,7 @@ fn enums_check_cases_nominal_types_payloads_and_method_ambiguity() {
             "bind every payload field or use '..'",
         ),
         ("E::B", "requires field x"),
-        ("E::B { x: true }", "expected Int, found Bool"),
+        ("E::B { x: true }", "expected int, found bool"),
         ("E::A { x: 1 }", "unknown field x"),
         ("E::A { __tag: \"B\" }", "other than __tag"),
         ("E::Other", "unknown variant"),
@@ -88,18 +88,18 @@ fn enums_check_cases_nominal_types_payloads_and_method_ambiguity() {
     ] {
         w.write(
             "entry.yax",
-            &format!("enum E {{ A, B {{ x: Int }} }}\nenum F {{ A, B {{ x: Int }} }}\n{body}"),
+            &format!("enum E {{ A, B {{ x: int }} }}\nenum F {{ A, B {{ x: int }} }}\n{body}"),
         );
         fails(w.cli(&["check", "entry.yax"]), diagnostic);
     }
-    w.write("entry.yax", "enum E { A { __tag: Int } }");
+    w.write("entry.yax", "enum E { A { __tag: int } }");
     fails(
         w.cli(&["check", "entry.yax"]),
         "reserved or duplicate enum field __tag",
     );
     w.write(
         "entry.yax",
-        "enum E { A { tag: String } } E::A { tag: \"v1\" }",
+        "enum E { A { tag: str } } E::A { tag: \"v1\" }",
     );
     ok(w.cli(&["compile", "entry.yax"]));
     assert_eq!(
@@ -126,9 +126,9 @@ import type { Target } from pkg::contracts::ssh;
   },
 }"#,
     );
-    w.write("policy/explicit.yax", "pub type network::Port = Int;");
-    w.write("policy/contracts.yax", "type Internal = Int;");
-    let enum_decl = "pub enum pkg::contracts::ssh::Target { Local, Ssh { port: Int } }\n42";
+    w.write("policy/explicit.yax", "pub type network::Port = int;");
+    w.write("policy/contracts.yax", "type Internal = int;");
+    let enum_decl = "pub enum pkg::contracts::ssh::Target { Local, Ssh { port: int } }\n42";
     w.write("policy/modules/ssh.yax", enum_decl);
     w.write("policy/route.yax", "import type { Target } from pkg::contracts::ssh;\n(t: Target) => match t { Target::Local => 0, Target::Ssh { port } => port }");
     w.write(
@@ -173,7 +173,7 @@ import type { Target } from pkg::contracts::ssh;
             && diagnostic.contains("modules/moved/deploy.yax:1:"),
         "{diagnostic}"
     );
-    w.write("policy/contracts.yax", "type Internal = Int;");
+    w.write("policy/contracts.yax", "type Internal = int;");
     w.write(
         "policy/modules/moved/deploy.yax",
         &enum_decl.replace("pkg::", ""),
@@ -196,7 +196,7 @@ fn a_local_enum_can_select_lazy_manifest_metadata() {
     w.write(
         "package.yax",
         r#"
-enum Mode { Standalone, Fleet { name: String } }
+enum Mode { Standalone, Fleet { name: str } }
 let
   mode = Mode::Standalone;
   unused = unused;
@@ -209,5 +209,5 @@ in {
 }
 "#,
     );
-    assert_eq!(ok(w.cli(&["check"])).trim(), "{ answer: Int }");
+    assert_eq!(ok(w.cli(&["check"])).trim(), "{ answer: int }");
 }

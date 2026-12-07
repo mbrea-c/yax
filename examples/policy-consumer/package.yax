@@ -1,0 +1,13 @@
+pub module Home {
+  options: let paragraphs = policy.paragraphs;
+  in { editor.notes: paragraphs },
+}
+
+{
+  package.name: "policy-consumer",
+  inputs.policy.path: "../policies",
+  outputs: _ => {
+    homeManagerModules.default: Home,
+    plain: policy.paragraphs:merge(["editor", "notes"], ["one", "two"]),
+  },
+}

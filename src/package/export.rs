@@ -115,6 +115,7 @@ fn stage(root: &Path, update: Option<&[String]>) -> Result<Prepared> {
     fs::write(vendor.join(OWNED), "1\n").map_err(ioerr)?;
     let mut wrapper = format!("{HEADER}{{\n");
     let mut values = String::new();
+    let mut input_scopes = String::new();
     let mut reachable = BTreeSet::new();
     let mut todo = vec![String::new()];
     while let Some(id) = todo.pop() {
@@ -170,8 +171,10 @@ fn stage(root: &Path, update: Option<&[String]>) -> Result<Prepared> {
             };
             args.push_str(&format!("{} = {provider}; ", quote(name)));
         }
+        let owner = quote(id);
+        input_scopes.push_str(&format!("{owner} = {{ {args} }}; "));
         values.push_str(&format!(
-            "  {dir} = (import ./yax-packages/{dir}/package.nix).outputs {{ {args} }};\n"
+            "  {dir} = (yaxOwnedImport ./yax-packages/{dir}/package.nix).outputs yaxPackageInputs.{owner};\n"
         ));
     }
     for (id, n) in graph.nodes.iter().filter(|(id, _)| reachable.contains(*id)) {
@@ -225,7 +228,7 @@ fn stage(root: &Path, update: Option<&[String]>) -> Result<Prepared> {
         }
         overrides(&mut wrapper, &graph, id, &key, &dep.inputs)?;
     }
-    wrapper.push_str(&format!("outputs = external: let\n{values}in root // {{ yaxTypeSignatures = builtins.fromJSON (builtins.readFile ./yax-interface.json); }};\n}}\n"));
+    wrapper.push_str(&format!("outputs = external: let\n  yaxPackageInputs = {{ {input_scopes} }};\n  yaxOwnedImport = builtins.scopedImport {{ inherit yaxPackageInputs yaxOwnedImport; }};\n{values}in root // {{ yaxTypeSignatures = builtins.fromJSON (builtins.readFile ./yax-interface.json); }};\n}}\n"));
     fs::write(tree.join("flake.nix"), wrapper).map_err(ioerr)?;
     let lockfile = tree.join("flake.lock");
     if !graph.lock.nix.is_null() {

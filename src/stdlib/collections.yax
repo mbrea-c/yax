@@ -1,0 +1,37 @@
+impl<T> List<T> {
+  append(self, other: List<T>): List<T> = self ++ other,
+  map<U>(self, f: T -> U): List<U> = builtins.map(f, self),
+  filter(self, f: T -> bool): List<T> = builtins.filter(f, self),
+  any(self, f: T -> bool): bool = builtins.any(f, self),
+  all(self, f: T -> bool): bool = builtins.all(f, self),
+  length(self): int = builtins.length(self),
+  fold<U>(self, initial: U, step: U -> T -> U): U = builtins.foldl'(step, initial, self),
+  toAttrs(self): Attrs<any> = builtins.listToAttrs(self),
+}
+
+impl<T> Attrs<T> {
+  keys(self): List<str> = builtins.attrNames(self),
+  values(self): List<T> = builtins.attrValues(self),
+  mapAttrs<U>(self, f: str -> T -> U): Attrs<U> = builtins.mapAttrs(f, self),
+}
+
+type PathLike = str | path;
+
+impl PathLike {
+  readFile(self): str = builtins.readFile(self),
+  readDir(self): Attrs<str> = builtins.readDir(self),
+  baseNameOf(self): str = builtins.baseNameOf(self),
+}
+
+impl str {
+  replaceStrings(self, from: List<str>, to: List<str>): str = builtins.replaceStrings(from, to, self),
+  fromJSON(self): any = builtins.fromJSON(self),
+}
+
+impl any {
+  equal(self, other: any): bool = self == other,
+  different(self, other: any): bool = self != other,
+  add(self, other: any): any = self + other,
+  toString(self): str = builtins.toString(self),
+  toJSON(self): str = builtins.toJSON(self),
+}

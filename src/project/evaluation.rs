@@ -3,6 +3,7 @@ use crate::check::{
     Types, accepts,
     config::{Facts, Node, OptionPath, Policy, Specialization, Write},
 };
+use crate::parser::parse;
 use crate::syntax::Error;
 
 mod cache;
@@ -38,6 +39,7 @@ struct Instance {
     patterns: BTreeMap<OptionPath, String>,
     alternatives: BTreeMap<OptionPath, Vec<Type>>,
     write_types: BTreeMap<OptionPath, Type>,
+    policy_ids: BTreeMap<OptionPath, String>,
     family: bool,
     params: Option<Types>,
     member_params: BTreeMap<Node, Types>,
@@ -229,6 +231,23 @@ impl Project<'_> {
                         &facts.span,
                         format!("incompatible freeform types at {}", prefix.join(".")),
                     ));
+                }
+                for (path, (id, write)) in &facts.policy_writes {
+                    if instance
+                        .policy_ids
+                        .insert(path.clone(), id.clone())
+                        .is_some_and(|old| old != *id)
+                        || instance
+                            .write_types
+                            .insert(path.clone(), write.clone())
+                            .is_some_and(|old| old != *write)
+                    {
+                        return Err(self.diagnostic(
+                            &node,
+                            &facts.span,
+                            format!("incompatible merge policies for {}", dotted(prefix, path)),
+                        ));
+                    }
                 }
                 for (path, ty) in &facts.typed_options {
                     if instance
@@ -543,7 +562,8 @@ impl Project<'_> {
                 .unwrap_or_default();
             if outer.is_empty()
                 && facts.families.is_empty()
-                && (facts.params.is_empty() || instance.params.is_none())
+                && (facts.params.is_empty()
+                    || (instance.params.is_none() && !instance.member_params.contains_key(node)))
                 && (facts.requested.is_empty()
                     || (!facts.requested.contains("config")
                         && args.is_none()

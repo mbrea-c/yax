@@ -1,5 +1,5 @@
 pub module Editor {
-  import modules [pkg::schema::Shared];
+  include [pkg::schema::Shared];
 
   homes.alice: module({ config, ... }) {
     banner: "Welcome, Alice",

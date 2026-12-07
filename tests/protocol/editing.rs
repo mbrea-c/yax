@@ -18,7 +18,7 @@ fn definitions_follow_lexical_scopes_methods_types_and_unsaved_imports() {
     let dep = Url::from_file_path(w.0.join("dep.yax")).unwrap();
     w.write("dep.yax", "{ saved: false }");
     let provider = "# unsaved\n{ conf.port: 22 }";
-    let src = "struct Host { value: Int }\nimpl Host { get(self): Int = self.value }\nlet lib = import ./dep.yax; host = Host { value: 3 }; f = host => host; in { unicode: \"😀\", result: lib.conf.port, local: f(host), method: host:get(), builtin: [1]:length() }";
+    let src = "struct Host { value: int }\nimpl Host { get(self): int = self.value }\nlet lib = import ./dep.yax; host = Host { value: 3 }; f = host => host; in { unicode: \"😀\", result: lib.conf.port, local: f(host), method: host:get(), builtin: [1]:length() }";
     let mut messages = vec![
         json!({"id":0,"method":"initialize"}),
         open(&dep, provider),
@@ -30,9 +30,9 @@ fn definitions_follow_lexical_scopes_methods_types_and_unsaved_imports() {
         ("port, local", "port:", true),
         ("conf.port, local", "conf.port:", true),
         ("./dep.yax", "# unsaved", true),
-        ("Host { value: 3", "Host { value: Int", false),
+        ("Host { value: 3", "Host { value: int", false),
         ("get(), builtin", "get(self)", false),
-        ("value }\nlet", "value: Int", false),
+        ("value }\nlet", "value: int", false),
     ];
     for (i, (site, _, _)) in cases.iter().enumerate() {
         messages.push(request(
@@ -68,7 +68,17 @@ fn definitions_follow_lexical_scopes_methods_types_and_unsaved_imports() {
             "{site}"
         );
     }
-    assert!(response(&frames, 30)["result"].is_null());
+    let location = &response(&frames, 30)["result"];
+    let path = Url::parse(location["uri"].as_str().unwrap())
+        .unwrap()
+        .to_file_path()
+        .unwrap();
+    assert!(path.ends_with("collections.yax"));
+    let source = std::fs::read_to_string(path).unwrap();
+    assert_eq!(
+        location["range"]["start"],
+        pos_at(&source, source.find("length(self)").unwrap())
+    );
 }
 
 #[test]
@@ -105,8 +115,8 @@ fn completions_work_mid_token_after_separators_and_in_unfinished_buffers() {
             "Ready",
             "Waiting",
         ),
-        ("interface Host { port: Int } x: Ho| => x", "Host", "false"),
-        ("let r = { m(self): Int = 2 }; in r:|", "m", "map"),
+        ("interface Host { port: int } x: Ho| => x", "Host", "false"),
+        ("let r = { m(self): int = 2 }; in r:|", "m", "map"),
         ("let local = 9; in \"lo|cal\"", "", "local"),
         ("let local = 9; in 0 # lo|", "", "local"),
     ];
@@ -279,10 +289,10 @@ fn native_package_definitions_follow_reexports_and_output_bindings() {
 {inputs.lib.path:"./lib", outputs:{lib,...}=>{ host:lib.build, port:(h: dyn Host => h.port) }}"#;
     let provider =
         "mod types; pub import type { Host } from pkg::types; { outputs: i => { build: 42 } }";
-    let types = "# unsaved declaration\npub interface Host { port: Int }";
+    let types = "# unsaved declaration\npub interface Host { port: int }";
     w.write("package.yax", manifest);
     w.write("lib/package.yax", provider);
-    w.write("lib/types.yax", "pub interface Host { port: Int }");
+    w.write("lib/types.yax", "pub interface Host { port: int }");
     let main = Url::from_file_path(w.0.join("package.yax")).unwrap();
     let dep = Url::from_file_path(w.0.join("lib/package.yax")).unwrap();
     let decl = Url::from_file_path(w.0.join("lib/types.yax")).unwrap();

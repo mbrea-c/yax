@@ -1,8 +1,8 @@
-pub mod fleet;
+pub namespace fleet;
 
-pub recursive mod features;
+pub recursive namespace features;
 
-pub recursive mod users;
+pub recursive namespace users;
 
 {
   package.name: "editor-fleet",
@@ -16,9 +16,8 @@ pub recursive mod users;
     inputs.nixpkgs.follows: "nixpkgs",
   },
   outputs: inputs => let
-    fleet = inputs.nixpkgs.lib.evalModules({
+    fleet = nixpkgs.lib.evalModules({
       modules: [pkg::fleet::Fleet],
-      specialArgs: { inputs: inputs },
     });
   in { nixosConfigurations: fleet.config.systems },
 }

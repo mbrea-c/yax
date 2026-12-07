@@ -1,0 +1,9 @@
+import type { OptionPolicy } from input::std::options;
+
+pub struct Paragraphs {}
+
+impl OptionPolicy<str, str> for Paragraphs {
+  check(self, value) = builtins.isString(value),
+  merge(self, path, values) = builtins.concatStringsSep("\n\n", values),
+  apply(self, value) = value,
+}

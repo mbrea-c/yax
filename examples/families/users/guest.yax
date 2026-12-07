@@ -1,5 +1,5 @@
 pub module pkg::users::Guest {
-  import modules [pkg::features::Login];
+  include [pkg::features::Login];
 
-  contribute Homes { programs.git.enable: true }
+  to Homes { programs.git.enable: true }
 }

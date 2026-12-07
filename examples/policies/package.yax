@@ -1,0 +1,5 @@
+pub namespace text;
+
+import type { Paragraphs } from pkg::text;
+
+{ package.name: "text-policies", outputs: _ => { paragraphs: Paragraphs {} } }

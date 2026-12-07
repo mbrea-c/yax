@@ -1,5 +1,5 @@
-struct User { userName: String }
-struct Host { label: String, users: Attrs<User> }
+struct User { userName: str }
+struct Host { label: str, users: Attrs<User> }
 
 module Accounts {
   contribute Systems {
@@ -13,8 +13,8 @@ module Tyrian {
   }
 }
 
-module Zathura {
-  contribute Homes({ config, ... }) params(host, user) {
+module Zathura params(host: Host, user: User) {
+  contribute Homes({ config, ... }) {
     options: { result: Opt::new(Str {}) },
     config: {
       programs.tyrian.enable: true,
@@ -24,9 +24,9 @@ module Zathura {
 }
 
 module Fleet({ config, ... }) {
-  import modules [Accounts, Tyrian, Zathura];
+  import modules [Accounts, Tyrian];
   family Systems params(host: Host) for (nameKey, host) in config.inventory at systems[nameKey];
-  family Homes within Systems params(user: User) for (login, user) in host.users at homes[login];
+  family Homes within Systems params(user: User) for (login, user) in host.users at homes[login] entrypoint Zathura;
   options: {
     systems: Opt::new(AttrsOfSubmodules {}),
     inventory: Opt::new(Value<Attrs<Host>> {}),

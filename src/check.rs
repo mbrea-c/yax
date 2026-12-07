@@ -236,7 +236,7 @@ fn resolve_scoped(
             for block in blocks {
                 let mut required = Types::new();
                 if let Some(key) = &block.contract {
-                    let contract = resolve_name(&key.name, &key.span, aliases, cache, visiting)?;
+                    let contract = recurse(&block.contract_annotation().unwrap(), cache, visiting)?;
                     if contract.contract_id().is_none() {
                         return Err(Error::at(key.span.clone(), "impl requires an interface"));
                     }
@@ -420,14 +420,14 @@ fn resolve_name(
     visiting: &mut BTreeSet<String>,
 ) -> Result<Type> {
     match name {
-        "Int" => Ok(Type::Int),
-        "Float" => Ok(Type::Float),
-        "Bool" => Ok(Type::Bool),
-        "String" => Ok(Type::String),
+        "int" | "Int" => Ok(Type::Int),
+        "float" | "Float" => Ok(Type::Float),
+        "bool" | "Bool" => Ok(Type::Bool),
+        "str" | "String" => Ok(Type::String),
         "Package" => Ok(Type::Package),
         "Json" => Ok(Type::Json),
-        "Path" => Ok(Type::Path),
-        "Dyn" => Ok(Type::Dyn),
+        "path" | "Path" => Ok(Type::Path),
+        "any" | "Dyn" => Ok(Type::Dyn),
         _ => {
             if let Some(t) = cache.get(name) {
                 return Ok(t.clone());
@@ -801,7 +801,7 @@ fn addition_type(left: &Type, right: &Type, span: &Span) -> Result<Type> {
             .and_then(|cases| overload_result(&cases, right))
             .ok_or_else(|| {
                 let message = if matches!(left, Int | Float) || matches!(right, Int | Float) {
-                    format!("expected Int or Float for numeric addition, found {left} + {right}")
+                    format!("expected int or float for numeric addition, found {left} + {right}")
                 } else {
                     format!("cannot add {left} + {right}")
                 };
@@ -815,7 +815,7 @@ fn addition(left: Value, right: Value, span: &Span, label: &str) -> Result<(Type
     let ty = addition_type(&left.ty, &right.ty, span)?;
     let operand = |v: &Value, other: &Type| {
         if v.ty == Dyn && matches!(other, Int | Float) {
-            let msg = quote(&format!("{label}: expected Int or Float"));
+            let msg = quote(&format!("{label}: expected int or float"));
             format!(
                 "((v: if builtins.isInt v || builtins.isFloat v then v else throw {msg}) {})",
                 v.nix
@@ -1426,31 +1426,17 @@ fn contract_info(
 }
 fn definitions(file: &File, path: &Path, context: &crate::modules::Context) -> Aliases {
     let mut definitions = file.aliases.clone();
-    let parameter = "C#std::Module".to_owned();
-    let module = Type::Template(
-        "Module".into(),
-        vec![parameter.clone()],
-        Box::new(Type::Contract(
-            ContractInfo {
-                id: "std::Module".into(),
-                name: "Module".into(),
-                owner: "std".into(),
-                source: Default::default(),
-                defaults: Default::default(),
-            },
-            Box::new(Type::OpenRecord(Types::from([(
-                "config".into(),
-                Type::Param(parameter),
-            )]))),
-        )),
-    );
-    definitions.insert(
-        "Module".into(),
-        Annotation {
-            span: 0..0,
-            form: TypeForm::Resolved(module),
-        },
-    );
+    if !(context.toolchain && path.ends_with("prelude.yax")) {
+        definitions.extend(crate::stdlib::prelude().iter().map(|(name, ty)| {
+            (
+                name.clone(),
+                Annotation {
+                    span: 0..0,
+                    form: TypeForm::Resolved(ty.clone()),
+                },
+            )
+        }));
+    }
     for (name, decl) in &file.config_modules {
         let ty = config::module_value_type(context, path, decl.span.start, Some(name));
         definitions.insert(
@@ -1583,6 +1569,7 @@ pub struct SourceFile<'a> {
     pub path: &'a Path,
 }
 pub struct Compiled {
+    pub std_methods: BTreeMap<String, (Type, String)>,
     pub(crate) selection: config::selection::Selection,
     pub facts: BTreeMap<usize, config::Facts>,
     pub roots: BTreeSet<config::Node>,
@@ -1594,6 +1581,7 @@ pub struct Compiled {
     pub method_sources: BTreeSet<PathBuf>,
 }
 pub struct Checker<'a> {
+    std_methods: BTreeMap<String, (Type, String)>,
     module_stack: Vec<usize>,
     config_reads: Vec<BTreeSet<config::OptionPath>>,
     facts: BTreeMap<usize, config::Facts>,
@@ -1672,6 +1660,7 @@ impl<'a> Checker<'a> {
             );
         }
         let mut c = Self {
+            std_methods: BTreeMap::new(),
             module_stack: Vec::new(),
             config_reads: Vec::new(),
             module_outputs,
@@ -1730,6 +1719,7 @@ impl<'a> Checker<'a> {
         value.nix = c.with_defaults(value.nix, &c.referenced_defaults);
         let selection = c.selection(&file.body);
         Ok(Compiled {
+            std_methods: c.std_methods,
             selection,
             value,
             facts: c.facts,
@@ -1750,6 +1740,27 @@ impl<'a> Checker<'a> {
             &self.type_scope,
             None,
         )
+    }
+    fn package_input(&self, name: &str, span: &Span) -> Result<(Type, String)> {
+        if name == "std" {
+            return Ok((Type::Record(Types::new()), "{}".into()));
+        }
+        let ty = if name == "self" && self.context.root.is_some() {
+            Type::Dyn
+        } else {
+            self.context
+                .inputs
+                .get(name)
+                .ok_or_else(|| Error::at(span.clone(), format!("unknown package input {name}")))?
+                .outputs
+                .clone()
+        };
+        let owner = quote(&self.context.instance);
+        let alias = quote(name);
+        Ok((
+            ty,
+            format!("(with {{ yaxPackageInputs = {{}}; }}; yaxPackageInputs.{owner}.{alias})"),
+        ))
     }
     fn label(&self, span: &Span, name: &str) -> String {
         let line = self.source[..span.start]
@@ -1825,6 +1836,22 @@ impl<'a> Checker<'a> {
             }
         }
         Ok((types, out))
+    }
+    fn let_bindings(
+        &mut self,
+        bindings: &[(AttributeKey, Expr)],
+        env: &Types,
+    ) -> Result<(Types, String)> {
+        let mut local = env.clone();
+        let mut out = std::string::String::from("(let ");
+        for i in binding_order(bindings)? {
+            let (key, value) = &bindings[i];
+            let name = &key.name;
+            let v = self.expr(value, &local)?;
+            out.push_str(&format!("yax_{name} = {}; ", v.nix));
+            local.insert(name.clone(), v.ty);
+        }
+        Ok((local, out))
     }
     fn expr(&mut self, e: &Expr, env: &Types) -> Result<Value> {
         self.expr_expected(e, env, None)
@@ -1925,9 +1952,19 @@ impl<'a> Checker<'a> {
             ),
             Native(ty, code) => (ty.clone(), code.clone()),
             Module(m) => self.config_module(m, env, None)?,
+            ModuleRef(path) if path.len() == 2 && path[0] == "input" => {
+                self.package_input(&path[1], &e.span)?
+            }
             ModuleRef(path) => self.module_ref(path, &e.span)?,
             Var(n) if !env.contains_key(n) && self.file.config_modules.contains_key(n) => {
                 self.module_ref(std::slice::from_ref(n), &e.span)?
+            }
+            Var(n) if !env.contains_key(n) && self.context.inputs.contains_key(n) => {
+                self.package_input(n, &e.span)?
+            }
+            Var(n) if n == "builtins" && !env.contains_key(n) => (Type::Dyn, "builtins".into()),
+            Var(n) if n == "std" && !env.contains_key(n) => {
+                (Type::Record(Types::new()), "{}".into())
             }
             Var(n) if n == "null" && !env.contains_key(n) => (Type::Unit, "null".into()),
             Var(n) => (
@@ -2008,15 +2045,7 @@ impl<'a> Checker<'a> {
             Method(base, key, unbound) => self.select_method(base, key, *unbound, env)?,
             Match(target, arms) => self.match_enum(target, arms, &e.span, env, expected)?,
             Let(bindings, body) => {
-                let mut local = env.clone();
-                let mut out = std::string::String::from("(let ");
-                for i in binding_order(bindings)? {
-                    let (key, value) = &bindings[i];
-                    let name = &key.name;
-                    let v = self.expr(value, &local)?;
-                    out.push_str(&format!("yax_{name} = {}; ", v.nix));
-                    local.insert(name.clone(), v.ty);
-                }
+                let (local, out) = self.let_bindings(bindings, env)?;
                 let v = self.expr_expected(body, &local, expected)?;
                 (v.ty, format!("{out}in {})", v.nix))
             }

@@ -2,18 +2,57 @@ use super::*;
 
 // Only expressions whose meaning is independent of inventory values may be used
 // to inspect a foreign evaluator's option declarations.
-pub(crate) fn schema_expression(expr: &Expr, file: &Path) -> Option<String> {
-    schema_expr_in(expr, file, &BTreeSet::new())
+#[derive(Clone, Copy)]
+pub(super) struct SchemaInputs<'a> {
+    aliases: &'a BTreeMap<String, String>,
+    shadowed: &'a Types,
 }
-
-pub(super) fn schema_expr_in(expr: &Expr, file: &Path, scope: &BTreeSet<String>) -> Option<String> {
-    fn render(expr: &Expr, file: &Path, locals: &BTreeSet<String>) -> Option<String> {
-        let sub = |e| render(e, file, locals);
+impl<'a> SchemaInputs<'a> {
+    pub(super) fn new(ctx: &'a crate::modules::Context, env: &'a Types) -> Self {
+        Self {
+            aliases: &ctx.nix_inputs,
+            shadowed: env,
+        }
+    }
+}
+impl Checker<'_> {
+    pub(super) fn schema_expression(&self, expr: &Expr, env: &Types) -> Option<String> {
+        schema_expr_in(
+            expr,
+            self.path,
+            &BTreeSet::new(),
+            SchemaInputs::new(self.context, env),
+        )
+    }
+}
+pub(super) fn schema_expr_in(
+    expr: &Expr,
+    file: &Path,
+    scope: &BTreeSet<String>,
+    inputs: SchemaInputs<'_>,
+) -> Option<String> {
+    fn render(
+        expr: &Expr,
+        file: &Path,
+        locals: &BTreeSet<String>,
+        inputs: SchemaInputs<'_>,
+    ) -> Option<String> {
+        let sub = |e| render(e, file, locals, inputs);
         match &expr.form {
             Form::String(s) => Some(quote(s)),
             Form::Bool(b) => Some(b.to_string()),
             Form::Int(n) => Some(n.to_string()),
             Form::Var(n) if locals.contains(n) => Some(format!("schema_{n}")),
+            Form::ModuleRef(path)
+                if path.len() == 2
+                    && path[0] == "input"
+                    && (inputs.aliases.contains_key(&path[1]) || path[1] == "self") =>
+            {
+                Some(format!("inputs.{}", quote(&path[1])))
+            }
+            Form::Var(n) if inputs.aliases.contains_key(n) && !inputs.shadowed.contains_key(n) => {
+                Some(format!("inputs.{}", quote(n)))
+            }
             Form::Var(n) if n == "inputs" || n == "lib" => Some(n.clone()),
             Form::Select(base, key) => Some(format!("({}).{}", sub(base)?, quote(&key.name))),
             Form::Call(f, x) => Some(format!("(({}) ({}))", sub(f)?, sub(x)?)),
@@ -23,7 +62,7 @@ pub(super) fn schema_expr_in(expr: &Expr, file: &Path, scope: &BTreeSet<String>)
                 Some(format!(
                     "(schema_{}: {})",
                     p.key.name,
-                    render(body, file, &scope)?
+                    render(body, file, &scope, inputs)?
                 ))
             }
             Form::Lambda(LambdaParam::Pattern(p), body)
@@ -41,7 +80,7 @@ pub(super) fn schema_expr_in(expr: &Expr, file: &Path, scope: &BTreeSet<String>)
                 if p.open {
                     args.push("...".into());
                 }
-                let body = render(body, file, &scope)?;
+                let body = render(body, file, &scope, inputs)?;
                 let body = if bindings.is_empty() {
                     body
                 } else {
@@ -63,13 +102,17 @@ pub(super) fn schema_expr_in(expr: &Expr, file: &Path, scope: &BTreeSet<String>)
                 let defs = defs
                     .iter()
                     .map(|(k, v)| {
-                        Some(format!("schema_{} = {};", k.name, render(v, file, &scope)?))
+                        Some(format!(
+                            "schema_{} = {};",
+                            k.name,
+                            render(v, file, &scope, inputs)?
+                        ))
                     })
                     .collect::<Option<Vec<_>>>()?;
                 Some(format!(
                     "(let {} in {})",
                     defs.join(" "),
-                    render(body, file, &scope)?
+                    render(body, file, &scope, inputs)?
                 ))
             }
             Form::Var(n) if n == "null" => Some("null".into()),
@@ -109,7 +152,7 @@ pub(super) fn schema_expr_in(expr: &Expr, file: &Path, scope: &BTreeSet<String>)
             _ => None,
         }
     }
-    render(expr, file, scope)
+    render(expr, file, scope, inputs)
 }
 
 // Keep closed settings such as nixpkgs.hostPlatform available to the foreign
@@ -120,15 +163,15 @@ pub(super) fn schema_config(
     file: &Path,
     path: &mut OptionPath,
     out: &mut Vec<(OptionPath, String)>,
+    inputs: SchemaInputs,
 ) {
     if let Form::Let(defs, body) = &expr.form {
         // Only lib and inputs can be free in a schema expression. A local
         // binding of either name changes its meaning.
-        if !defs
-            .iter()
-            .any(|(key, _)| matches!(key.name.as_str(), "lib" | "inputs"))
-        {
-            schema_config(body, file, path, out);
+        if !defs.iter().any(|(key, _)| {
+            matches!(key.name.as_str(), "lib" | "inputs") || inputs.aliases.contains_key(&key.name)
+        }) {
+            schema_config(body, file, path, out, inputs);
         }
     } else if let Form::Record(r) = &expr.form
         && r.constructor.is_none()
@@ -138,11 +181,11 @@ pub(super) fn schema_config(
         for (keys, value) in &r.fields {
             let len = path.len();
             path.extend(keys.iter().map(|k| k.name.clone()));
-            schema_config(value, file, path, out);
+            schema_config(value, file, path, out, inputs);
             path.truncate(len);
         }
     } else if !path.is_empty()
-        && let Some(nix) = schema_expression(expr, file)
+        && let Some(nix) = schema_expr_in(expr, file, &BTreeSet::new(), inputs)
     {
         out.push((path.clone(), nix));
     }
@@ -178,7 +221,7 @@ impl Checker<'_> {
         {
             return self.call(fun, arg, env, span);
         }
-        let Some(eval) = schema_expression(target, self.path) else {
+        let Some(eval) = self.schema_expression(target, env) else {
             return fallback(
                 self,
                 "the checked evaluator must be resolvable from locked inputs or a local import",
@@ -223,7 +266,7 @@ impl Checker<'_> {
                 }
                 facts
                     .foreign
-                    .push((item.span.clone(), schema_expression(item, self.path)));
+                    .push((item.span.clone(), self.schema_expression(item, env)));
             }
             facts.imports.push((node, item.span.clone()));
         }
@@ -233,7 +276,7 @@ impl Checker<'_> {
                 if path[0].name == "modules" {
                     continue;
                 }
-                let expr=schema_expression(value,self.path).ok_or_else(||Error::at(value.span.clone(),
+                let expr=self.schema_expression(value,env).ok_or_else(||Error::at(value.span.clone(),
                     "cannot certify evaluator arguments that depend on runtime values; use a family for parameterized modules"))?;
                 let key = path
                     .iter()
@@ -445,7 +488,7 @@ impl Checker<'_> {
                 .evaluator
                 .as_ref()
                 .map(|e| {
-                    schema_expression(e, self.path).ok_or_else(|| {
+                    self.schema_expression(e, &local).ok_or_else(|| {
                         Error::at(
                             e.span.clone(),
                             "family evaluator needs a statically identifiable binding",
@@ -687,7 +730,7 @@ pub(super) fn nix_option_type(
     })
 }
 
-fn option_type(ty: &Type, lib: &str) -> Option<String> {
+pub(super) fn option_type(ty: &Type, lib: &str) -> Option<String> {
     let prefix = format!("{lib}.types");
     Some(match ty {
         Type::Attrs(v) => format!("({prefix}.attrsOf {})", option_type(v, lib)?),

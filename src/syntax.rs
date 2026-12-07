@@ -167,6 +167,12 @@ impl Type {
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Dyn => f.write_str("any"),
+            Self::Int => f.write_str("int"),
+            Self::Float => f.write_str("float"),
+            Self::String => f.write_str("str"),
+            Self::Bool => f.write_str("bool"),
+            Self::Path => f.write_str("path"),
             Self::Module => f.write_str("Module"),
             Self::ModuleValue { name, .. } => f.write_str(name.as_deref().unwrap_or("module")),
             Self::Contract(_, shape) => write!(f, "{shape}"),
@@ -363,8 +369,23 @@ pub struct PublicPath {
 pub struct ImplBlock {
     pub target: AttributeKey,
     pub contract: Option<AttributeKey>,
+    pub arguments: Vec<Annotation>,
+    pub generics: Vec<TypeParameter>,
     pub methods: Vec<Method>,
 }
+impl ImplBlock {
+    pub fn contract_annotation(&self) -> Option<Annotation> {
+        self.contract.as_ref().map(|key| Annotation {
+            span: key.span.clone(),
+            form: if self.arguments.is_empty() {
+                TypeForm::Name(key.name.clone())
+            } else {
+                TypeForm::Apply(key.clone(), self.arguments.clone())
+            },
+        })
+    }
+}
+
 #[derive(Debug)]
 pub struct FileModule {
     pub public: bool,
@@ -496,6 +517,7 @@ pub struct RowParam {
 
 #[derive(Clone, Debug)]
 pub struct RowFamily {
+    pub header_end: usize,
     pub name: AttributeKey,
     pub parent: Option<AttributeKey>,
     pub requires: Vec<Parameter>,
