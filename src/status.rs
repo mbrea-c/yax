@@ -4,7 +4,7 @@ use std::fmt::Display;
 use std::io::{self, IsTerminal, Write};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthChar;
 
 struct Status {
     start: Instant,
@@ -71,16 +71,6 @@ fn append_detail(out: &mut String, mut detail: &str) {
 fn schema_line(event: &SchemaProgress, verbose: bool) -> (&str, String) {
     let (verb, action) = event.action.split_once(' ').unwrap_or((event.action, ""));
     let mut heading = format!("{action} for {}", event.subject);
-    if heading.width() > DETAIL_WIDTH {
-        let subject = if let Some(path) = event.subject.strip_prefix("family ") {
-            heading = format!("{action} for family");
-            path
-        } else {
-            heading = format!("{action} for");
-            &event.subject
-        };
-        append_detail(&mut heading, subject);
-    }
     if verbose {
         if event.context != event.subject {
             append_detail(&mut heading, &event.context);
@@ -116,14 +106,16 @@ pub fn finished() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use unicode_width::UnicodeWidthStr;
 
     #[test]
     fn editor_progress_is_compact_and_verbose_details_fit() {
         let path = "設定".repeat(45);
-        let mut event = SchemaProgress {
+        let family = "yax-dotfiles::modules::nixvim::nixvim-config::NixvimConfig::Editor";
+        let event = SchemaProgress {
             action: "Inspecting option contracts",
-            subject: "family Editor".into(),
-            context: "family Editor".into(),
+            subject: format!("family {family}"),
+            context: format!("family {family}"),
             location: "at editors.<Editor#2> (modules/nixvim/nixvim-config.yax)".into(),
             work: vec![
                 format!("autoCmd, {path} (+247 more)"),
@@ -134,26 +126,13 @@ mod tests {
             let (verb, body) = schema_line(event, verbose);
             format!("{verb:>12} {body}")
         };
-        assert_eq!(
-            render(&event, false),
-            "  Inspecting option contracts for family Editor"
-        );
+        let heading = format!("  Inspecting option contracts for family {family}");
+        assert_eq!(render(&event, false), heading);
         let details = render(&event, true);
+        assert_eq!(details.lines().next(), Some(heading.as_str()));
         assert!(details.contains(&event.location));
         assert!(details.contains("300 literal checks"));
         assert!(details.replace(INDENT, "").contains(&path));
-        assert!(details.lines().all(|row| row.width() <= 80));
-        let family = "yax-dotfiles::modules::nixvim::nixvim-config::NixvimConfig::Editor";
-        event.subject = format!("family {family}");
-        event.context = event.subject.clone();
-        assert_eq!(
-            render(&event, false),
-            format!("  Inspecting option contracts for family{INDENT}{family}")
-        );
-        event.subject = path.clone();
-        event.context = path.clone();
-        let summary = render(&event, false);
-        assert!(summary.replace(INDENT, "").contains(&path));
-        assert!(summary.lines().all(|row| row.width() <= 80));
+        assert!(details.lines().skip(1).all(|row| row.width() <= 80));
     }
 }

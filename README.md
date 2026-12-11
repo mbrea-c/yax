@@ -741,7 +741,7 @@ metadata.
 
 During a check, Yax prints package names and elapsed time to stderr. When it
 needs Nix to evaluate options, it names the module or family. Family names include
-both their package and declaring module. Long names wrap at 80 columns.
+both their package and declaring module on the same line as the action.
 Use `yax check -v` to see each query with its source location, option paths and
 counts on indented lines. Use `yax check -q` to suppress progress. The inferred
 type goes to stdout.
