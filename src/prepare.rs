@@ -290,23 +290,21 @@ pub fn update(root: &Path, inputs: &[String]) -> io::Result<()> {
         .write(true)
         .open(prep.cache.join("update.lock"))?;
     lock.lock()?;
+    let lockfile = prep.root.join("flake.lock");
+    let previous = crate::package::Lock::from_flake_file(&lockfile)?;
     let reference = prep.reference()?;
-    let status = nix()
-        .args([
-            "flake",
-            "update",
-            "--flake",
-            &reference,
-            "--output-lock-file",
-        ])
-        .arg(prep.root.join("flake.lock"))
-        .args(inputs)
-        .status()?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(io::Error::other(format!(
-            "nix flake update exited with {status}"
-        )))
-    }
+    output(
+        nix()
+            .args([
+                "flake",
+                "update",
+                "--flake",
+                &reference,
+                "--output-lock-file",
+            ])
+            .arg(&lockfile)
+            .args(inputs),
+    )?;
+    crate::package::Lock::from_flake_file(&lockfile)?.report_updates(&previous);
+    Ok(())
 }

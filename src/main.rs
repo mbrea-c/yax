@@ -84,7 +84,7 @@ enum Command {
         #[arg(default_value = ".", value_name = "DIR")]
         directory: PathBuf,
     },
-    /// Update the source flake.lock using Nix (optionally only the named inputs)
+    /// Refresh all or selected input pins and report what changed
     Update {
         #[arg(long = "flake", default_value = ".", value_name = "DIR")]
         directory: PathBuf,

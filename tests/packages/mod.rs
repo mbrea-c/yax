@@ -380,16 +380,95 @@ fn named_git_update_rechecks_uses_and_preserves_a_working_lock_on_failure() {
     w.write("library/sub/package.yax", "{outputs:i=>{f:n: str=>n;};}");
     commit("string");
     ok(w.cli(&["check"]));
-    fails(w.cli(&["update", "lib"]), "expected str, found int");
+    let failure = w.cli(&["update", "lib"]);
+    assert!(!String::from_utf8_lossy(&failure.stderr).contains("Updated lib"));
+    fails(failure, "expected str, found int");
     assert_eq!(w.read("yax.lock"), lock);
     w.write(
         "package.yax",
         &w.read("package.yax").replace("lib.f(42)", "lib.f(\"yes\")"),
     );
-    ok(w.cli(&["update", "lib"]));
+    let updated = w.cli(&["update", "lib"]);
+    let new_rev = ok(run(&git, "git", &["rev-parse", "HEAD"]));
+    let summary = format!("Updated lib {} → {}", &rev[..9], &new_rev[..9]);
+    assert!(String::from_utf8_lossy(&updated.stderr).contains(&summary));
+    assert!(ok(updated).is_empty());
+    let unchanged = w.cli(&["update", "lib"]);
+    assert!(String::from_utf8_lossy(&unchanged.stderr).contains("Already up to date"));
+    ok(unchanged);
+    let quiet = w.cli(&["update", "-q", "lib"]);
+    assert!(quiet.stderr.is_empty());
+    assert!(ok(quiet).is_empty());
     let pins: Value = serde_json::from_str(&w.read("yax.lock")).unwrap();
     assert_ne!(pins["pins"]["lib"]["rev"], pins["pins"]["fixed"]["rev"]);
     ok(w.cli(&["check"]));
+}
+
+#[test]
+fn update_reports_nix_flake_revisions_by_their_package_input_path() {
+    let w = Workspace::new();
+    let repo = w.0.join("upstream");
+    fs::create_dir(&repo).unwrap();
+    ok(run(&repo, "git", &["init", "-qb", "main"]));
+    let commit = |value| {
+        w.write(
+            "upstream/flake.nix",
+            &format!("{{ outputs = _: {{ n = {value}; }}; }}"),
+        );
+        ok(run(&repo, "git", &["add", "flake.nix"]));
+        ok(run(
+            &repo,
+            "git",
+            &[
+                "-c",
+                "user.name=Yax",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-qm",
+                "flake",
+            ],
+        ));
+        ok(run(&repo, "git", &["rev-parse", "HEAD"]))
+            .trim()
+            .to_owned()
+    };
+    let set_input = |rev: &str| {
+        w.write("helper/package.yax", &format!(
+            r#"{{ inputs.provider: {{kind: "flake", url: "git+file://{}?rev={rev}"}}, outputs: i => {{ n: i.provider.n }} }}"#, repo.display()));
+    };
+    w.write(
+        "package.yax",
+        r#"{ inputs.helper.path: "./helper", outputs: i => { n: i.helper.n } }"#,
+    );
+    let old = commit(1);
+    set_input(&old);
+    ok(w.cli(&["lock"]));
+
+    let new = commit(2);
+    set_input(&new);
+    let result = w.cli(&["update", "helper/provider"]);
+    let log = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        log.contains(&format!(
+            "Updated helper/provider {} → {}",
+            &old[..9],
+            &new[..9]
+        )),
+        "{log}"
+    );
+    ok(result);
+    let again = w.cli(&["update", "helper/provider"]);
+    assert!(String::from_utf8_lossy(&again.stderr).contains("Already up to date"));
+    ok(again);
+
+    w.write("helper/package.yax", "{outputs: _ => { n: 3 }}");
+    let removed = w.cli(&["update"]);
+    assert!(
+        String::from_utf8_lossy(&removed.stderr)
+            .contains(&format!("Removed helper/provider {}", &new[..9]))
+    );
+    ok(removed);
 }
 
 #[test]

@@ -402,8 +402,18 @@ pub fn update(root: &Path, refresh: &[String]) -> Result<()> {
     let root = absolute(root);
     let directory = File::open(&root).map_err(ioerr)?;
     directory.lock().map_err(ioerr)?;
+    // Compare under the same directory lock as the write. An empty refresh is yax lock.
+    let previous = if refresh.is_empty() {
+        None
+    } else {
+        Some(Lock::read(&root)?)
+    };
     let (prepared, _) = snapshot_package(&root, Some(refresh))?.compile()?;
-    crate::replace(&root.join("yax.lock"), &json(&prepared.lock)?).map_err(ioerr)
+    crate::replace(&root.join("yax.lock"), &json(&prepared.lock)?).map_err(ioerr)?;
+    if let Some(previous) = previous {
+        prepared.lock.report_updates(&previous);
+    }
+    Ok(())
 }
 pub fn reference(root: &Path) -> Result<String> {
     let stage = snapshot_package(&absolute(root), None)?;

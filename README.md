@@ -674,6 +674,8 @@ Local path dependencies reflect working-tree edits.
 `yax lock` retains matching pins. `yax update policy` refreshes a named input
 and its dependencies. Without names, `yax update` refreshes the whole graph.
 An update checks the resulting package signatures before replacing the lockfile.
+It prints each added, updated, or removed input to stderr, with the old and new
+revisions for updates. If the pins already match, it prints `Already up to date`.
 Commit `yax.lock` for reproducible Git and Nix inputs.
 
 Compatible version ranges for the same Git origin and subdirectory share a

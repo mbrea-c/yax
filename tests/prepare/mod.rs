@@ -90,12 +90,15 @@ fn update_writes_source_lock_and_preserves_relative_source_only_input() {
         "{ outputs:(inputs)=>{ lib.n:3; }; }",
     );
     let result = yax(&w, &["update"]);
+    assert!(String::from_utf8_lossy(&result.stderr).contains("Added policy"));
     ok(result);
     let lock = w.read("project/flake.lock");
     assert!(
         lock.contains("./policy") && !lock.contains("/nix/store/") && !lock.contains("/cache/")
     );
-    ok(yax(&w, &["update", "policy"]));
+    let update = yax(&w, &["update", "policy"]);
+    assert!(String::from_utf8_lossy(&update.stderr).contains("Already up to date"));
+    ok(update);
     assert_eq!(eval(&w.0, &ok(yax(&w, &["flake-ref"])), "n").trim(), "3");
     assert!(!w.0.join("project/.git").exists());
     assert!(!w.0.join("project/policy/flake.nix").exists());

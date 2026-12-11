@@ -1,6 +1,7 @@
 mod contracts;
 mod export;
 mod git;
+mod summary;
 use crate::{
     check,
     manifest::{self, Dependency, Manifest},
@@ -40,7 +41,7 @@ fn nix() -> Command {
     n
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Local {
     path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
