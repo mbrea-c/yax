@@ -65,7 +65,28 @@ pub struct Artifact {
     pub code: String,
     pub type_only: bool,
 }
-pub(crate) type SchemaReporter = std::sync::Arc<dyn Fn(&str, String) + Send + Sync>;
+pub(crate) struct SchemaProgress {
+    pub action: &'static str,
+    pub subject: String,
+    pub context: String,
+    pub location: String,
+    pub work: Vec<String>,
+}
+
+impl std::fmt::Display for SchemaProgress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} for {} {} — {}",
+            self.action,
+            self.context,
+            self.location,
+            self.work.join(" · ")
+        )
+    }
+}
+
+pub(crate) type SchemaReporter = std::sync::Arc<dyn Fn(SchemaProgress) + Send + Sync>;
 pub(crate) type SchemaCache = std::rc::Rc<std::cell::RefCell<SchemaResults>>;
 
 #[derive(Default)]

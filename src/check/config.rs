@@ -152,6 +152,7 @@ pub(crate) struct Facts {
     pub span: Span,
     pub defaults: Vec<(OptionPath, Selection)>,
     pub families: BTreeMap<String, FamilyFacts>,
+    pub family_owner: String,
     pub contributions: Vec<(AttributeKey, Node)>,
     pub contribution_captures: BTreeMap<Node, BTreeSet<String>>,
     pub typed_options: BTreeMap<OptionPath, Type>,
@@ -341,6 +342,54 @@ impl Checker<'_> {
             _ => {}
         }
     }
+    fn family_owner(&self, name: Option<&str>, start: usize) -> String {
+        let ctx = self.context;
+        let source = ctx
+            .root
+            .as_deref()
+            .and_then(|root| self.path.strip_prefix(root).ok())
+            .unwrap_or(self.path);
+        let local = match name {
+            Some(name) => {
+                let declared = self
+                    .file
+                    .public_paths
+                    .get(name)
+                    .map(|p| p.segments.as_slice());
+                if let Some([root, rest @ ..]) = declared
+                    && root == "pkg"
+                {
+                    rest.join("::")
+                } else if let Some(mount) = ctx.mounts.get(self.path) {
+                    let local = declared.map_or_else(|| name.to_owned(), |path| path.join("::"));
+                    mount
+                        .iter()
+                        .map(String::as_str)
+                        .chain([local.as_str()])
+                        .collect::<Vec<_>>()
+                        .join("::")
+                } else {
+                    format!("{}::{name}", source.display())
+                }
+            }
+            None => {
+                let (line, column) = crate::project::position(self.source, start);
+                format!("{}:{}:{}", source.display(), line + 1, column + 1)
+            }
+        };
+        if !ctx.instance.is_empty() {
+            format!("input::{}::{local}", ctx.instance.replace('/', "::"))
+        } else if let Some(package) = ctx
+            .package_name
+            .as_deref()
+            .or_else(|| ctx.root.as_deref()?.file_name()?.to_str())
+        {
+            format!("{package}::{local}")
+        } else {
+            local
+        }
+    }
+
     pub(super) fn config_module(
         &mut self,
         m: &ConfigModule,
@@ -581,6 +630,9 @@ impl Checker<'_> {
             );
             (options, config, slots) =
                 self.compile_families(m, &local, &mut facts, &whole, options, config)?;
+            if !facts.families.is_empty() {
+                facts.family_owner = self.family_owner(name, m.span.start);
+            }
         }
         let key = name.map_or_else(String::new, |n| {
             let root = self

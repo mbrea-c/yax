@@ -803,8 +803,10 @@ fn foreign_keyed_destinations_come_from_the_evaluators_imports() {
     module Feature params(user: str) { contribute Homes({ osClass, ... }) { enabled: user == osClass } }
     module Root {
       import modules [Bind];
-      family Systems params(host: str) for (key, host) in {} at systems[key] using import ./eval.nix;
-      family Homes within Systems params(user: str) for (login, user) in {} at accounts[login] entrypoint Feature;
+      param(host: str) from ["desktop"];
+      param(user: str) requires { host } from ["alice"];
+      family Systems requires { host } { path: systems[host], evaluate: import ./eval.nix }
+      family Homes in Systems requires { user } { path: accounts[user], entrypoint: Feature }
       options: { systems: Opt::new(Value<Attrs<any>> {}) },
     }
     Root"#;
@@ -822,6 +824,26 @@ fn foreign_keyed_destinations_come_from_the_evaluators_imports() {
     );
     w.write("root.yax", &src.replace("user == osClass", "25"));
     fails(w.cli(&["check", "root.yax"]), "enabled expects bool");
+
+    w.write(
+        "package.yax",
+        r#"pub namespace root; { package.name: "fleet", outputs: _ => {} }"#,
+    );
+    w.write("root.yax", &src.replace("module Root", "pub module Root"));
+    let checked = std::process::Command::new(env!("CARGO_BIN_EXE_yax"))
+        .current_dir(&w.0)
+        .env("XDG_CACHE_HOME", w.0.join("cache"))
+        .args(["check", ".", "--module", "pkg::root::Root"])
+        .output()
+        .unwrap();
+    let progress = String::from_utf8(checked.stderr.clone()).unwrap();
+    ok(checked);
+    for family in ["Systems", "Homes"] {
+        assert!(
+            progress.contains(&format!("family fleet::root::Root::{family}")),
+            "{progress}"
+        );
+    }
 }
 
 #[test]

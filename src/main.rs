@@ -28,7 +28,7 @@ struct Cli {
     /// Suppress Yax progress messages
     #[arg(short, long, global = true, conflicts_with = "verbose")]
     quiet: bool,
-    /// Show every Nix option query that needs evaluation
+    /// Show every Nix option query with its location and details
     #[arg(short, long, global = true)]
     verbose: bool,
     #[command(subcommand)]

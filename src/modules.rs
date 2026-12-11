@@ -112,6 +112,7 @@ pub struct Context {
     pub nix_inputs: BTreeMap<String, String>,
     pub nix_local_sources: std::sync::Arc<BTreeMap<String, PathBuf>>,
     pub root: Option<PathBuf>,
+    pub(crate) package_name: Option<String>,
     pub providers: BTreeMap<String, std::sync::Arc<Context>>,
     pub inputs: BTreeMap<String, Api>,
     pub originals: BTreeMap<String, Api>,

@@ -176,6 +176,7 @@ pub(super) struct Schema {
     origin: PathBuf,
     evaluator: String,
     label: String,
+    module_names: Vec<String>,
     config_values: Vec<String>,
     dynamic_pkgs: Option<(Node, Span, OptionPath)>,
     parents: Vec<(Vec<String>, OptionPath)>,
@@ -187,6 +188,7 @@ impl Schema {
             origin: origin.into(),
             evaluator,
             label,
+            module_names: Vec::new(),
             config_values: Vec::new(),
             dynamic_pkgs: None,
             parents: Vec::new(),
@@ -200,9 +202,10 @@ impl Schema {
             .push((std::mem::take(&mut child.modules), path.clone()));
         child
     }
-    pub(super) fn family_child(&self, path: &OptionPath, name: &str) -> Self {
+    pub(super) fn family_child(&self, path: &OptionPath, label: String) -> Self {
         let mut schema = self.child(path);
-        schema.label = format!("family {name}");
+        schema.label = label;
+        schema.module_names.clear();
         schema
     }
     fn progress(
@@ -212,7 +215,7 @@ impl Schema {
         prefix: &[String],
         requests: &BTreeMap<OptionPath, Demand>,
         args: &Value,
-    ) -> String {
+    ) -> crate::project::SchemaProgress {
         let preview = |names: &[String]| {
             let mut text = names.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
             if names.len() > 3 {
@@ -267,8 +270,9 @@ impl Schema {
             let plural = if literals.len() == 1 { "" } else { "s" };
             work.push(format!("{} literal check{plural}", literals.len()));
         }
-        let work = work.join(" · ");
-        let action = action.description();
+        if let Some(members) = args["members"].as_array() {
+            work.push(format!("{} sibling module contexts", members.len()));
+        }
         let origin = self
             .origin
             .strip_prefix(
@@ -277,16 +281,29 @@ impl Schema {
                     .unwrap_or(self.origin.parent().unwrap_or(Path::new(""))),
             )
             .unwrap_or(&self.origin);
-        let dest = if prefix.is_empty() {
-            String::new()
+        let location = if prefix.is_empty() {
+            format!("({})", origin.display())
         } else {
-            format!(" at {}", prefix.join("."))
+            format!("at {} ({})", prefix.join("."), origin.display())
         };
-        format!(
-            "{action} for {}{dest} ({}) — {work}",
-            self.label,
-            origin.display()
-        )
+        let context = if self.module_names.is_empty() {
+            self.label.clone()
+        } else {
+            format!("{} ({})", self.module_names.join(", "), self.label)
+        };
+        let subject = self
+            .module_names
+            .first()
+            .and_then(|name| name.rsplit("::").next())
+            .unwrap_or(&self.label)
+            .to_owned();
+        crate::project::SchemaProgress {
+            action: action.description(),
+            context,
+            subject,
+            location,
+            work,
+        }
     }
     fn option_projection(&self) -> (String, String) {
         let mut levels = self
@@ -466,20 +483,17 @@ impl Project<'_> {
             return Ok(None);
         };
         if prefix.is_empty() {
-            let names = instance
+            schema.module_names = instance
                 .modules
                 .iter()
                 .filter_map(|(node, _)| {
                     self.facts[node]
                         .identity
                         .as_ref()
-                        .map(|(_, name)| name.as_str())
+                        .map(|(_, name)| name.clone())
                 })
                 .take(3)
-                .collect::<Vec<_>>();
-            if !names.is_empty() {
-                schema.label = format!("{} ({})", names.join(", "), schema.label);
-            }
+                .collect();
         }
         let mut requests = instance.reads.clone();
         let mut arguments = BTreeSet::new();
@@ -933,11 +947,7 @@ impl Project<'_> {
         };
         let progress = |action| {
             if let Some(report) = &self.schema_reporter {
-                let mut message = schema.progress(action, ctx, prefix, requests, &args);
-                if let Some(members) = args["members"].as_array() {
-                    message.push_str(&format!(" ({} sibling module contexts)", members.len()));
-                }
-                report(&schema.label, message);
+                report(schema.progress(action, ctx, prefix, requests, &args));
             }
         };
         let lock = super::inputs::projected_lock(

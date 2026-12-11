@@ -473,6 +473,7 @@ impl Graph {
                     .map(|(name, _)| (name.clone(), export::fname(&edge(id, name))))
                     .collect(),
                 root: Some(node.root.clone()),
+                package_name: node.package.as_ref().and_then(|m| m.package.name.clone()),
                 instance: id.clone(),
                 package_roots: self
                     .nodes

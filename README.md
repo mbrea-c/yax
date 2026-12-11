@@ -733,9 +733,11 @@ metadata.
 | `yax lsp` | Start the language server on standard input/output. |
 
 During a check, Yax prints package names and elapsed time to stderr. When it
-needs Nix to evaluate options, it shows the first query for each evaluator or
-family in the project, including the option paths. Use `yax check -v` for every
-query or `yax check -q` to suppress progress. The inferred type goes to stdout.
+needs Nix to evaluate options, it names the module or family. Family names include
+both their package and declaring module. Long names wrap at 80 columns.
+Use `yax check -v` to see each query with its source location, option paths and
+counts on indented lines. Use `yax check -q` to suppress progress. The inferred
+type goes to stdout.
 The same progress flags work when preparing a package for `build` or `flake-ref`.
 
 A direct Nix-flake-style `flake.yax` entry is also supported. It uses the
