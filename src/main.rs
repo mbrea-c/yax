@@ -8,6 +8,7 @@ mod parser;
 mod prepare;
 mod project;
 mod semantic;
+mod status;
 mod stdlib;
 mod syntax;
 
@@ -24,6 +25,12 @@ use std::{fs, io};
 #[derive(Parser)]
 #[command(name = "yax", version)]
 struct Cli {
+    /// Suppress Yax progress messages
+    #[arg(short, long, global = true, conflicts_with = "verbose")]
+    quiet: bool,
+    /// Show every Nix option query that needs evaluation
+    #[arg(short, long, global = true)]
+    verbose: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -195,6 +202,15 @@ fn fmt_files(files: &[PathBuf], check: bool, width: usize) -> CliResult<()> {
 
 fn check_file(file: &Path, module: Option<&str>) -> CliResult<()> {
     let path = input(file)?;
+    let package = path.file_name().is_some_and(|n| n == "package.yax");
+    if let Some(name) = module {
+        status::line("Checking", format_args!("{name} ({})", file.display()));
+    } else {
+        status::line(
+            if package { "Resolving" } else { "Checking" },
+            file.display(),
+        );
+    }
     let buffers = Buffers::new();
     if let Some(name) = module {
         let mut project = Project::for_file(&buffers, &path).map_err(|d| d.render())?;
@@ -205,7 +221,7 @@ fn check_file(file: &Path, module: Option<&str>) -> CliResult<()> {
         println!("{name}");
         return Ok(());
     }
-    if path.file_name().is_some_and(|n| n == "package.yax") {
+    if package {
         let mut unchecked = BTreeSet::new();
         let ty = package::check(path.parent().unwrap(), &buffers, &mut unchecked)?;
         for note in unchecked {
@@ -231,6 +247,7 @@ fn compile(file: &Path, dest: Option<&Path>, verify: bool) -> CliResult<()> {
         let root = path.parent().unwrap();
         return package::publish(root, root, verify, false);
     }
+    status::line("Compiling", file.display());
     let output = dest.map_or_else(|| path.with_extension("nix"), absolute);
     if output.extension().is_none_or(|s| s != "nix") {
         return Err("output must have a .nix extension".into());
@@ -282,7 +299,24 @@ fn write_artifacts(project: &Project<'_>, verify: bool) -> CliResult<()> {
 }
 
 fn run() -> CliResult<()> {
-    match Cli::parse().command {
+    let cli = Cli::parse();
+    if !cli.quiet
+        && !matches!(
+            &cli.command,
+            None | Some(Command::Fmt { .. } | Command::Lsp { .. })
+        )
+    {
+        status::start(cli.verbose);
+    }
+    let result = dispatch(cli.command);
+    if result.is_ok() {
+        status::finished();
+    }
+    result
+}
+
+fn dispatch(command: Option<Command>) -> CliResult<()> {
+    match command {
         Some(Command::Build {
             directory,
             output,
@@ -298,6 +332,14 @@ fn run() -> CliResult<()> {
             } else {
                 format!("{reference}#{}", output.trim_start_matches('#'))
             };
+            status::line(
+                "Building",
+                if output.is_empty() {
+                    "default"
+                } else {
+                    &output
+                },
+            );
             let status = std::process::Command::new("nix")
                 .args([
                     "--extra-experimental-features",

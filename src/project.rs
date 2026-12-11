@@ -65,7 +65,7 @@ pub struct Artifact {
     pub code: String,
     pub type_only: bool,
 }
-pub(crate) type SchemaReporter = std::sync::Arc<dyn Fn(String) + Send + Sync>;
+pub(crate) type SchemaReporter = std::sync::Arc<dyn Fn(&str, String) + Send + Sync>;
 pub(crate) type SchemaCache = std::rc::Rc<std::cell::RefCell<SchemaResults>>;
 
 #[derive(Default)]
@@ -127,7 +127,7 @@ impl<'a> Project<'a> {
             schema_cache: Default::default(),
             cacheable_preparation: std::cell::Cell::new(true),
             cancelled: None,
-            schema_reporter: None,
+            schema_reporter: crate::status::schema_reporter(),
             active: BTreeSet::new(),
             facts: Default::default(),
             module_contexts: Default::default(),

@@ -593,6 +593,13 @@ impl Graph {
             }
             context.index(buffers).map_err(|e| e.message)?;
             if !id.is_empty() || include_root {
+                let metadata = &node.package.as_ref().unwrap().package;
+                let name = metadata.name.as_deref().unwrap_or(if id.is_empty() {
+                    "package.yax"
+                } else {
+                    id.as_str()
+                });
+                crate::status::line("Checking", name);
                 apis.insert(
                     id.clone(),
                     check(id, &context).map_err(|e| {

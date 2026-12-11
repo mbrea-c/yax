@@ -887,20 +887,24 @@ impl Project<'_> {
                 )
             },
         );
-        let inputs = scope_inputs("inputs", ctx);
+        let lib = scope_inputs("inputs.nixpkgs.lib", ctx);
         let batched = args.get("members").is_some();
         let driver = if batched {
             include_str!("batch-options.nix")
         } else {
             "inspect: options: args: inspect (args // { inherit options; })"
         };
-        let body = |options: &str, adapters: &str, definitions: &str| {
+        let body = |options: &str,
+                    adapters: &str,
+                    definitions: &str,
+                    lock: &Value,
+                    local_sources: &str| {
             format!(
-                "let optionRoot = ({}); allInputs = ({}) (builtins.fromJSON {}) (builtins.fromJSON {}); inputs = {inputs}; lib = inputs.nixpkgs.lib; yaxConfigValue = {definitions}; inspect = args: ({}) (args // {{ inherit optionRoot; adapters = {adapters}; }}); in ({driver}) inspect ({options})",
+                "let optionRoot = ({}); allInputs = ({}) (builtins.fromJSON {}) (builtins.fromJSON {}); lib = {lib}; yaxConfigValue = {definitions}; inspect = args: ({}) (args // {{ inherit optionRoot; adapters = {adapters}; }}); in ({driver}) inspect ({options})",
                 include_str!("option-root.nix"),
                 include_str!("locked-inputs.nix"),
-                quote(&ctx.nix_lock.to_string()),
-                quote(&serde_json::to_string(ctx.nix_local_sources.as_ref()).unwrap()),
+                quote(&lock.to_string()),
+                quote(local_sources),
                 include_str!("schema.nix"),
             )
         };
@@ -908,7 +912,13 @@ impl Project<'_> {
             "i: builtins.elemAt [ {} ] i",
             schema.config_values.join(" ")
         );
-        let full = body(options, &adapters, &values);
+        let full = body(
+            options,
+            &adapters,
+            &values,
+            &ctx.nix_lock,
+            &serde_json::to_string(ctx.nix_local_sources.as_ref()).unwrap(),
+        );
         let live = format!(
             "let yaxLocalPath = builtins.toPath; yaxLocalImport = p: import (yaxLocalPath p); in ({full}) (builtins.fromJSON {})",
             quote(&args.to_string())
@@ -927,11 +937,18 @@ impl Project<'_> {
                 if let Some(members) = args["members"].as_array() {
                     message.push_str(&format!(" ({} sibling module contexts)", members.len()));
                 }
-                report(message);
+                report(&schema.label, message);
             }
         };
+        let lock = super::inputs::projected_lock(
+            &ctx.nix_lock,
+            [options, &adapters, &lib]
+                .into_iter()
+                .chain(schema.config_values.iter().map(String::as_str)),
+        );
+        let lock = lock.as_ref().unwrap_or(&ctx.nix_lock);
         let cached = if let Some(pure) =
-            super::cache::Capture::new(ctx, options, &adapters, &schema.config_values)
+            super::cache::Capture::new(lock, options, &adapters, &schema.config_values)
         {
             if let Some(root) = self.source_root
                 && pure.sources.iter().any(|p| {
@@ -948,7 +965,8 @@ impl Project<'_> {
             }
             // Keep the declarations and structure in the shared key. A cold
             // query observes the specific configuration RHSs that Nix forces.
-            let pure_body = |definitions: &str| body(&pure.options, &pure.adapters, definitions);
+            let pure_body =
+                |definitions: &str| body(&pure.options, &pure.adapters, definitions, lock, "{}");
             let shape = pure_body("yaxConfiguration");
             let values = format!("i: builtins.elemAt [ {} ] i", pure.values.join(" "));
             let definitions =
@@ -995,10 +1013,30 @@ impl Project<'_> {
         let validation_key = cache.key(&key, &literals);
         let all_values = blake3::hash(query.expression.as_bytes()).to_hex();
         let exact = |base: &str| format!("{base}-{all_values}");
-        let mut contract = cache
-            .lookup(&key, &exact(&key), query.values)
-            .as_ref()
-            .and_then(super::cache::Cache::contract);
+        let mut contract = cache.lookup_contract(&key, all_values.as_str(), query.values);
+        let declarations = if contract.is_none() {
+            super::cache::Declarations::lookup(
+                cache,
+                query.shape,
+                &contract_args,
+                all_values.as_str(),
+                query.values,
+            )
+        } else {
+            None
+        };
+        let mut eval_args = std::borrow::Cow::Borrowed(query.args);
+        let mut evaluated_key = key.clone();
+        if let Some(plan) = &declarations {
+            contract = plan.complete();
+            if contract.is_none()
+                && contract_args["requests"].as_array().unwrap().len() != plan.missing.len()
+            {
+                contract_args["requests"] = Value::Array(plan.missing.clone());
+                eval_args.to_mut()["requests"] = contract_args["requests"].clone();
+                evaluated_key = cache.key(query.shape, &contract_args);
+            }
+        }
         let mut invalid = if literals.as_array().is_none_or(Vec::is_empty) {
             Some(serde_json::json!([]))
         } else {
@@ -1032,7 +1070,7 @@ impl Project<'_> {
             let expr = format!(
                 "(yaxLocalImport: let yaxLocalPath = _: builtins.abort \"Yax needs a live local path\"; result=({}) (builtins.fromJSON {}); in builtins.trace \"yax-option-recording\" {{ {reflect} {validate} }}) {}",
                 query.expression,
-                quote(&query.args.to_string()),
+                quote(&eval_args.to_string()),
                 cache.importer
             );
             let (result, log) = match self.eval_schema(&expr, true) {
@@ -1048,8 +1086,16 @@ impl Project<'_> {
                 let Some(v) = super::cache::Cache::contract(&result["contract"]) else {
                     return Ok(None);
                 };
-                contract = Some(v);
-                save(&key, &result["contract"]);
+                save(&evaluated_key, &result["contract"]);
+                if let Some(plan) = &declarations {
+                    plan.record(cache, &evaluated_key, &v);
+                    contract = plan.merge(v);
+                    if contract.is_none() {
+                        return Ok(None);
+                    }
+                } else {
+                    contract = Some(v);
+                }
             }
             if invalid.is_none() {
                 invalid = Some(result["invalid"].clone());
@@ -1195,16 +1241,4 @@ pub(super) fn accepts_path_string(expected: &Type, actual: &Type) -> bool {
             .all(|a| accepts(e, a) || accepts_path_string(e, a)),
         _ => false,
     }
-}
-
-fn scope_inputs(expr: &str, ctx: &crate::modules::Context) -> String {
-    let bindings = ctx
-        .nix_inputs
-        .iter()
-        .map(|(name, root)| format!("{} = allInputs.{};", quote(name), quote(root)))
-        .collect::<Vec<_>>()
-        .join(" ");
-    format!(
-        "(let inputs = {{ self = throw \"the package outputs are unavailable during option discovery\"; {bindings} }}; in {expr})"
-    )
 }

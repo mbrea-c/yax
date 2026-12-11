@@ -182,15 +182,10 @@ impl Imports {
 }
 
 impl Capture {
-    pub fn new(
-        ctx: &crate::modules::Context,
-        options: &str,
-        adapters: &str,
-        values: &[String],
-    ) -> Option<Self> {
+    pub fn new(lock: &Value, options: &str, adapters: &str, values: &[String]) -> Option<Self> {
         // A local flake input may have changed since it was locked. The live
         // fetcher must still check its narHash before we reuse its answers.
-        if ctx.nix_lock["nodes"].as_object().is_some_and(|nodes| {
+        if lock["nodes"].as_object().is_some_and(|nodes| {
             nodes.values().any(|n| {
                 n.get("locked")
                     .is_some_and(|l| l["narHash"].as_str().is_none() || l["type"] == "path")
@@ -225,6 +220,118 @@ impl Capture {
             adapters,
             values,
         })
+    }
+}
+
+// Each request points back to the batch that proved it. Lookups still validate
+// that batch's observed configuration reads and its immutable store artifact.
+pub(super) struct Declarations {
+    namespace: String,
+    paths: Vec<Option<Value>>,
+    pub missing: Vec<Value>,
+    metadata: Option<Value>,
+}
+
+impl Declarations {
+    pub fn lookup(
+        cache: &Cache,
+        shape: &str,
+        args: &Value,
+        variant: &str,
+        values: &[String],
+    ) -> Option<Self> {
+        let mut common = args.clone();
+        let requests = common.as_object_mut()?.remove("requests")?;
+        let namespace = cache.key(shape, &common);
+        let mut plan = Self {
+            namespace,
+            paths: Vec::new(),
+            missing: Vec::new(),
+            metadata: None,
+        };
+        let mut batches = BTreeMap::new();
+        for request in requests.as_array()? {
+            let found = cache
+                .read(&plan.index_key(request))
+                .map(|index| (index, false))
+                .or_else(|| {
+                    cache
+                        .read(&plan.index_key(&request["path"]))
+                        .map(|index| (index, true))
+                })
+                .and_then(|(index, any_demand)| {
+                    let (key, position): (String, usize) = serde_json::from_value(index).ok()?;
+                    blake3::Hash::from_hex(&key).ok()?;
+                    let batch = batches
+                        .entry(key.clone())
+                        .or_insert_with(|| cache.lookup_contract(&key, variant, values))
+                        .as_ref()?;
+                    let row = batch["paths"].get(position)?;
+                    if !row.is_null()
+                        && (row["path"] != request["path"]
+                            || (any_demand && row["namespace"] != true))
+                    {
+                        return None;
+                    }
+                    plan.metadata.get_or_insert_with(|| {
+                        serde_json::json!({
+                            "args": batch["args"],
+                            "packages": batch["packages"],
+                            "paths": [],
+                        })
+                    });
+                    Some(row.clone())
+                });
+            if found.is_none() {
+                plan.missing.push(request.clone());
+            }
+            plan.paths.push(found);
+        }
+        Some(plan)
+    }
+
+    fn index_key(&self, request: &Value) -> String {
+        format!(
+            "path-{}-{}",
+            self.namespace,
+            blake3::hash(request.to_string().as_bytes()).to_hex()
+        )
+    }
+
+    pub fn record(&self, cache: &Cache, key: &str, batch: &Value) {
+        for (i, request) in self.missing.iter().enumerate() {
+            let Some(row) = batch["paths"].get(i) else {
+                continue;
+            };
+            // schema.nix tests absence and namespaces before consulting demand.
+            let lookup = if row.is_null() || row["namespace"] == true {
+                &request["path"]
+            } else {
+                request
+            };
+            cache.write(&self.index_key(lookup), &serde_json::json!([key, i]));
+        }
+    }
+
+    pub fn complete(&self) -> Option<Value> {
+        if !self.missing.is_empty() {
+            return None;
+        }
+        self.merge(self.metadata.clone()?)
+    }
+
+    pub fn merge(&self, mut batch: Value) -> Option<Value> {
+        let mut fresh = batch["paths"].as_array()?.iter();
+        let paths = self
+            .paths
+            .iter()
+            .map(|hit| hit.as_ref().or_else(|| fresh.next()).cloned())
+            .collect::<Option<Vec<_>>>()?;
+        if fresh.next().is_some() {
+            return None;
+        }
+        batch["paths"] = Value::Array(paths);
+        Some(batch)
     }
 }
 
@@ -285,6 +392,12 @@ impl Cache {
             h.update(value.as_bytes());
         }
         Some(h.finalize().to_hex().to_string())
+    }
+
+    pub fn lookup_contract(&self, key: &str, variant: &str, values: &[String]) -> Option<Value> {
+        self.lookup(key, &format!("{key}-{variant}"), values)
+            .as_ref()
+            .and_then(Self::contract)
     }
 
     pub fn contract(path: &Value) -> Option<Value> {

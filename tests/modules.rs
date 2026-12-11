@@ -939,7 +939,16 @@ evalModulesWith(import ./eval.nix, { modules: [Editor] })"#;
             .output()
             .unwrap()
     };
-    ok(check("str"));
+    let cold = check("str");
+    let log = String::from_utf8_lossy(&cold.stderr);
+    assert!(
+        log.contains("Inspecting option contracts") && log.contains("Editor"),
+        "{log}"
+    );
+    ok(cold);
+    let warm = check("str");
+    assert!(!String::from_utf8_lossy(&warm.stderr).contains("Inspecting option contracts"));
+    ok(warm);
     w.write("main.yax", &src.replace("strict: true", "strict: false"));
     fails(check("str"), "expects bool");
     w.write("main.yax", src);

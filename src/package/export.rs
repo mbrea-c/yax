@@ -112,6 +112,7 @@ fn overrides(
     Ok(())
 }
 fn snapshot_package(root: &Path, update: Option<&[String]>) -> Result<Stage> {
+    crate::status::line("Preparing", root.display());
     let buffers = Buffers::new();
     let mut graph = Graph::load(root, &buffers, update)?;
     let refresh = update.unwrap_or_default();
@@ -424,6 +425,7 @@ pub fn reference(root: &Path) -> Result<String> {
     if let Ok(target) = fs::read_link(&entry)
         && cmd(nix().arg("path-info").arg(&target)).is_ok()
     {
+        crate::status::line("Fresh", root.display());
         return Ok(format!("path:{}", target.display()));
     }
     let (prepared, reusable) = stage.compile()?;

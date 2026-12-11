@@ -9,7 +9,9 @@ use crate::syntax::Error;
 mod cache;
 mod families;
 mod foreign;
+mod inputs;
 use families::FamilyInstance;
+use inputs::scope_inputs;
 
 type Arguments = Option<Types>;
 type Member = (Node, Arguments);
@@ -111,7 +113,7 @@ impl Project<'_> {
         let schema = self.facts.get(root).and_then(|f| {
             Some(foreign::Schema::new(
                 &root.0,
-                f.evaluator.clone()?,
+                scope_inputs(f.evaluator.as_deref()?, &self.module_contexts[&root.0]),
                 f.evaluator_label.clone(),
             ))
         });

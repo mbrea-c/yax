@@ -44,13 +44,13 @@ impl Documents {
             project.cancelled = Some(Box::new(move || flag.load(Ordering::Acquire)));
         }
         if let Some(token) = self.request_progress.clone() {
-            project.schema_reporter = Some(Arc::new(move |message| {
+            project.schema_reporter = Some(Arc::new(move |_, message| {
                 let _ = output(
                     json!({"jsonrpc":"2.0","method":"$/progress","params":{"token":token,"value":{"kind":"report","message":message}}}),
                 );
             }));
         } else if let Some(progress) = self.progress.clone() {
-            project.schema_reporter = Some(Arc::new(move |message| {
+            project.schema_reporter = Some(Arc::new(move |_, message| {
                 let _ = progress.report(message);
             }));
         }

@@ -504,11 +504,15 @@ option metadata for the paths used by the program. The checker stores contracts
 from pure evaluations as JSON in the Nix store. Its index under
 `$XDG_CACHE_HOME/yax/option-contracts` (by default `~/.cache/yax/option-contracts`)
 lets a fresh CLI or editor process reuse a contract without starting Nix.
-The key covers the locked inputs, module composition, evaluator arguments,
-requested option shapes, and contents of supported local Nix imports, including
-their transitive imports. The checker tests whether a contract depends on
-configuration values and includes them in its key when needed. It caches
-literal predicate results separately. Sibling submodules that share a parent evaluator
+For statically selected inputs, the key covers their transitive lock graph,
+including resolved `follows` edges. An unrelated plugin pin can change without
+invalidating the Home Manager declarations. Passing the whole input set to an
+evaluator keeps every visible input in scope. Hosts can reuse individual option
+lookups across different sets of requests when the module composition, evaluator
+arguments, demanded type shape, and relevant inputs match. The key also covers
+supported local Nix imports and their transitive contents. Configuration values
+read by Nix during discovery participate in reuse. Literal predicates have a
+separate cache. Sibling submodules that share a parent evaluator
 can be inspected together while keeping their own option types and predicates.
 A store garbage collection can reclaim
 a contract. The next check recreates it. Evaluators that need live files or
@@ -727,6 +731,12 @@ metadata.
 | `yax compile [file.yax] [-o out.nix] [--check]` | Generate or verify Nix. In a native package root the default entry is `package.yax`. |
 | `yax fmt [file.yax …] [--check]` | Format or check source. Use `yax fmt -` for standard input. |
 | `yax lsp` | Start the language server on standard input/output. |
+
+During a check, Yax prints package names and elapsed time to stderr. When it
+needs Nix to evaluate options, it shows the first query for each evaluator or
+family in the project, including the option paths. Use `yax check -v` for every
+query or `yax check -q` to suppress progress. The inferred type goes to stdout.
+The same progress flags work when preparing a package for `build` or `flake-ref`.
 
 A direct Nix-flake-style `flake.yax` entry is also supported. It uses the
 ordinary Nix input syntax and `flake.lock`, and its inputs enter as `any`.

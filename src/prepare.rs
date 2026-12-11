@@ -216,6 +216,7 @@ impl Preparation {
     }
 
     fn reference(&self) -> io::Result<String> {
+        crate::status::line("Preparing", self.root.display());
         let scratch = Scratch::new(&self.cache)?;
         let tree = scratch.0.join("source");
         let sources = snapshot(&self.root, &tree, &scratch.0, false)?;
@@ -240,9 +241,11 @@ impl Preparation {
                 .status()?
                 .success()
         {
+            crate::status::line("Fresh", self.root.display());
             return Ok(format!("path:{}", store_path.display()));
         }
         let buffers = Buffers::new();
+        crate::status::line("Checking", self.root.join("flake.yax").display());
         let mut project = Project::in_snapshot(&buffers, &tree);
         for file in sources {
             project

@@ -32,6 +32,30 @@ fn cli_help_version_and_usage_errors() {
 }
 
 #[test]
+fn check_progress_keeps_stdout_scriptable() {
+    let w = Workspace::new();
+    w.write("main.yax", "42");
+    let result = w.cli(&["check", "main.yax"]);
+    let log = String::from_utf8(result.stderr.clone()).unwrap();
+    assert_eq!(ok(result), "int\n");
+    assert!(
+        log.contains("Checking main.yax") && log.contains("Finished in "),
+        "{log}"
+    );
+    assert!(!log.contains('\x1b'));
+    let quiet = w.cli(&["check", "-q", "main.yax"]);
+    assert!(quiet.stderr.is_empty());
+    assert_eq!(ok(quiet), "int\n");
+
+    w.write("main.yax", "undefinedName");
+    for args in [&["check", "main.yax"][..], &["-q", "check", "main.yax"]] {
+        let failure = w.cli(args);
+        assert!(!String::from_utf8_lossy(&failure.stderr).contains("Finished"));
+        fails(failure, "undefinedName");
+    }
+}
+
+#[test]
 fn imports_keep_types_and_paths_when_output_moves() {
     let w = Workspace::new();
     w.write("data/settings.nix", "{ n = 10; }");

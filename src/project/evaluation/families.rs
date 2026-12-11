@@ -666,7 +666,7 @@ impl Project<'_> {
             let schema = if let Some(expr) = &d.evaluator {
                 Some(foreign::Schema::new(
                     &f.origin.0,
-                    expr.clone(),
+                    scope_inputs(expr, &self.module_contexts[&f.origin.0]),
                     format!("family {}", f.name),
                 ))
             } else {
