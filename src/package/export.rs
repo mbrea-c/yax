@@ -123,7 +123,7 @@ fn snapshot_package(root: &Path, update: Option<&[String]>) -> Result<Stage> {
     fs::create_dir_all(&vendor).map_err(ioerr)?;
     fs::write(vendor.join(OWNED), "1\n").map_err(ioerr)?;
     let mut wrapper = format!("{HEADER}{{\n");
-    let mut values = String::new();
+    let mut values = format!("  yaxFlakeInput = {};\n", include_str!("flake-input.nix"));
     let mut input_scopes = String::new();
     let mut reachable = BTreeSet::new();
     let mut todo = vec![String::new()];
@@ -168,12 +168,7 @@ fn snapshot_package(root: &Path, update: Option<&[String]>) -> Result<Stage> {
         if !reachable.contains(id) {
             continue;
         }
-        let me = if id.is_empty() {
-            "external.self".into()
-        } else {
-            format!("({dir} // {{outPath=./yax-packages/{dir};}})")
-        };
-        let mut args = format!("self = {me}; ");
+        let mut args = String::new();
         for (name, child) in &n.edges {
             let provider = if let Some(path) = nix_target(&graph, child) {
                 let name = fname(&edge(id, name));
@@ -186,16 +181,31 @@ fn snapshot_package(root: &Path, update: Option<&[String]>) -> Result<Stage> {
                 }
                 format!("external.{}", quote(&name))
             } else {
-                let v = encoded(child);
-                format!("({v} // {{outPath=./yax-packages/{v};}})")
+                encoded(child)
             };
             args.push_str(&format!("{} = {provider}; ", quote(name)));
         }
         let owner = quote(id);
-        input_scopes.push_str(&format!("{owner} = {{ {args} }}; "));
-        values.push_str(&format!(
-            "  {dir} = (yaxOwnedImport ./yax-packages/{dir}/package.nix).outputs yaxPackageInputs.{owner};\n"
-        ));
+        let inputs = format!("{dir}Inputs");
+        let outputs = format!(
+            "(yaxOwnedImport ./yax-packages/{dir}/package.nix).outputs yaxPackageInputs.{owner}"
+        );
+        values.push_str(&format!("  {inputs} = {{ {args} }};\n"));
+        let me = if id.is_empty() {
+            values.push_str(&format!("  root = {outputs};\n"));
+            format!("external.self // {{ inputs = {inputs}; }}")
+        } else {
+            let rev = graph
+                .lock
+                .pins
+                .get(id)
+                .map_or_else(|| "null".into(), |pin| quote(&pin.rev));
+            values.push_str(&format!(
+                "  {dir} = yaxFlakeInput ./yax-packages/{dir} {inputs} {rev} ({outputs});\n"
+            ));
+            dir
+        };
+        input_scopes.push_str(&format!("{owner} = {inputs} // {{ self = {me}; }}; "));
     }
     let mut flake_roots = BTreeMap::new();
     for (id, n) in graph.nodes.iter().filter(|(id, _)| reachable.contains(*id)) {

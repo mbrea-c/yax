@@ -602,16 +602,33 @@ impl Graph {
                     id.as_str()
                 });
                 crate::status::line("Checking", name);
-                apis.insert(
-                    id.clone(),
-                    check(id, &context).map_err(|e| {
-                        if id.is_empty() {
-                            e
-                        } else {
-                            format!("input {id}: {e}")
+                let mut api = check(id, &context).map_err(|e| {
+                    if id.is_empty() {
+                        e
+                    } else {
+                        format!("input {id}: {e}")
+                    }
+                })?;
+                if !id.is_empty()
+                    && let Type::Record(fields) = &mut api.outputs
+                {
+                    let outputs = Type::Record(fields.clone());
+                    let mut inputs = context.input_types();
+                    inputs.remove("self");
+                    let mut source = BTreeMap::from([("outPath".into(), Type::Path)]);
+                    if self.lock.pins.contains_key(id) {
+                        for name in ["rev", "shortRev"] {
+                            source.insert(name.into(), Type::String);
+                            fields.entry(name.into()).or_insert(Type::String);
                         }
-                    })?,
-                );
+                    }
+                    fields.insert("outPath".into(), Type::Path);
+                    fields.insert("sourceInfo".into(), Type::Record(source));
+                    fields.insert("_type".into(), Type::String);
+                    fields.insert("inputs".into(), Type::Record(inputs));
+                    fields.insert("outputs".into(), outputs);
+                }
+                apis.insert(id.clone(), api);
             }
             contexts.insert(id.clone(), context);
         }

@@ -434,9 +434,11 @@ original option type and returns a Nixpkgs type describing its accepted values. 
 { lib }: { pluginId = _: lib.types.str; }
 ```
 
-These are handwritten interop contracts tied to the package's pins. The checker uses them when inspecting a foreign
-evaluator. Nix still applies the original predicates and merge functions. Yax also distinguishes the input and result
-of Nix coercions and checks record fields inside lists of submodules.
+The checker inherits these contracts through native package inputs. Each adapter receives its declaring package's
+pinned `nixpkgs.lib`. Declare a contract once in the package that integrates the upstream option. If two independent
+inputs supply a contract for the same type, the checker reports the conflict when that type is used. A local
+`package.optionTypes` entry can resolve it. Nix still applies the original predicates and merge functions. Yax also
+distinguishes the input and result of Nix coercions and checks record fields inside lists of submodules.
 
 ### Parameterized module families
 
@@ -670,6 +672,9 @@ With no selector Yax resolves the Git default branch. Input names are local
 aliases. The root `yax.lock` records Git revisions and source hashes, local
 source snapshots, package bindings, and the lock graph for native Nix inputs.
 Local path dependencies reflect working-tree edits.
+Each native package sees its own resolved dependencies in `input::self.inputs`,
+including `follows` replacements. A consumer can inspect the same bindings through
+`input::provider.inputs` and the provider's output set through `input::provider.outputs`.
 
 `yax lock` retains matching pins. `yax update policy` refreshes a named input
 and its dependencies. Without names, `yax update` refreshes the whole graph.

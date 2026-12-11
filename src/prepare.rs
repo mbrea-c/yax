@@ -37,6 +37,7 @@ fn nix() -> Command {
 pub(crate) struct Scratch(pub PathBuf);
 impl Scratch {
     pub(crate) fn new(cache: &Path) -> io::Result<Self> {
+        let cache = cache.canonicalize()?;
         for n in 0u64.. {
             let path = cache.join(format!(".prepare-{}-{n}", std::process::id()));
             match fs::DirBuilder::new().mode(0o700).create(&path) {

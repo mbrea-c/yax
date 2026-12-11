@@ -161,6 +161,122 @@ fn follows_checks_the_callers_used_signature_including_return_types() {
     );
     assert_eq!(w.read("yax.lock"), lock);
 }
+
+#[test]
+fn package_self_inputs_and_outputs_follow_each_instances_bindings() {
+    let w = Workspace::new();
+    w.write("base/package.yax", "{outputs: _ => {n: 42}}");
+    w.write("other/package.yax", "{outputs: _ => {n: 77}}");
+    w.write(
+        "provider/package.yax",
+        r#"{
+      inputs.helper.path: "../base",
+      outputs: args => {
+        n: input::self.inputs.helper.n,
+        viaArgs: args.self.outputs.n,
+        names: builtins.attrNames(args.self.inputs),
+      },
+    }"#,
+    );
+    w.write(
+        "package.yax",
+        r#"{
+      inputs.other.path: "./other",
+      inputs.provider: {path: "./provider", inputs.helper.follows: "other"},
+      outputs: i => { probe: [
+        i.provider.viaArgs, input::self.inputs.provider.n, i.provider.inputs.helper.n,
+        i.provider.outputs.n, i.provider.names, builtins.attrNames(input::self.inputs)
+      ] },
+    }"#,
+    );
+    ok(w.cli(&["lock"]));
+    let reference = ok(w.cli(&["flake-ref"]));
+    assert_eq!(
+        eval(&w.0, reference.trim(), "probe"),
+        json!([77, 77, 77, 77, ["helper"], ["other", "provider"]])
+    );
+}
+
+#[test]
+fn package_preparation_accepts_a_symlinked_temp_directory() {
+    let w = Workspace::new();
+    let root = w.0.join("project");
+    w.write("project/package.yax", "{outputs: _ => {n: 42}}");
+    fs::create_dir(w.0.join("physical")).unwrap();
+    let tmp = w.0.join("link");
+    std::os::unix::fs::symlink(w.0.join("physical"), &tmp).unwrap();
+    let reference = ok(std::process::Command::new(env!("CARGO_BIN_EXE_yax"))
+        .current_dir(&root)
+        .env("TMPDIR", &tmp)
+        .arg("flake-ref")
+        .output()
+        .unwrap());
+    assert_eq!(eval(&root, reference.trim(), "n"), json!(42));
+}
+
+#[test]
+fn downstream_evaluators_inherit_transitive_option_type_adapters() {
+    let w = Workspace::new();
+    w.write(
+        "provider/types.nix",
+        "_: { customFlag = _: {name = \"bool\";}; }",
+    );
+    w.write(
+        "provider/package.yax",
+        r#"{package.optionTypes: ./types.nix, outputs: _ => {}}"#,
+    );
+    w.write(
+        "middle/package.yax",
+        r#"{inputs.provider.path: "../provider", outputs: _ => {}}"#,
+    );
+    w.write(
+        "eval.nix",
+        "_: { options.enabled = { _type = \"option\"; type.name = \"customFlag\"; }; }",
+    );
+    let src = r#"module Config { enabled: true }
+        { inputs.middle.path: "./middle", outputs: _ => evalModulesWith(import ./eval.nix, {modules: [Config]}) }"#;
+    w.write("package.yax", src);
+    ok(w.cli(&["lock"]));
+    ok(w.cli(&["check"]));
+    w.write("package.yax", &src.replace("enabled: true", "enabled: 3"));
+    fails(w.cli(&["check"]), "expects bool");
+
+    // The same provider reached twice is still a single declaration.
+    let diamond = src.replace(
+        "inputs.middle.path:",
+        r#"inputs.direct.path: "./provider", inputs.middle.path:"#,
+    );
+    w.write("package.yax", &diamond);
+    ok(w.cli(&["lock"]));
+
+    w.write(
+        "second/package.yax",
+        r#"{package.optionTypes: ./types.nix, outputs: _ => {}}"#,
+    );
+    w.write(
+        "second/types.nix",
+        "_: {customFlag = _: {name = \"str\";};}",
+    );
+    let conflict = src.replace(
+        "inputs.middle.path:",
+        r#"inputs.second.path: "./second", inputs.middle.path:"#,
+    );
+    w.write("package.yax", &conflict);
+    fails(
+        w.cli(&["lock"]),
+        "conflicting option type adapters for customFlag",
+    );
+    w.write("selected.nix", "_: {customFlag = _: {name = \"bool\";};}");
+    w.write(
+        "package.yax",
+        &conflict.replace(
+            "inputs.middle.path:",
+            "package.optionTypes: ./selected.nix, inputs.middle.path:",
+        ),
+    );
+    ok(w.cli(&["lock"]));
+}
+
 fn tag(w: &Workspace, version: &str, n: i32) {
     let git = w.0.join("library");
     w.write(

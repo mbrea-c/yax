@@ -2,6 +2,50 @@ use super::*;
 use crate::check::quote;
 use serde_json::Value;
 
+// Collect package instances once even when a dependency is reached through a diamond.
+fn option_adapters(root: &crate::modules::Context) -> String {
+    let mut packages = Vec::new();
+    let mut pending = vec![root];
+    let mut seen = BTreeSet::new();
+    let mut any = false;
+    while let Some(ctx) = pending.pop() {
+        if !seen.insert(&ctx.instance) {
+            continue;
+        }
+        let local = if let Some(path) = &ctx.option_types {
+            any = true;
+            let path = ctx.root.as_ref().unwrap().join(path);
+            let lib = scope_inputs("inputs.nixpkgs.lib", ctx);
+            format!(
+                "((yaxLocalImport {}) {{ lib = {lib}; }})",
+                quote(&path.to_string_lossy())
+            )
+        } else {
+            "{}".into()
+        };
+        let inputs = ctx
+            .providers
+            .keys()
+            .map(|id| quote(id))
+            .collect::<Vec<_>>()
+            .join(" ");
+        packages.push(format!(
+            "{} = {{ inputs = [ {inputs} ]; local = {local}; }};",
+            quote(&ctx.instance)
+        ));
+        pending.extend(ctx.providers.values().map(|p| p.as_ref()));
+    }
+    if !any {
+        return "{}".into();
+    }
+    format!(
+        "(({}) {} {{ {} }})",
+        include_str!("option-adapters.nix"),
+        quote(&root.instance),
+        packages.join(" ")
+    )
+}
+
 #[derive(Clone, Default, PartialEq, serde::Serialize)]
 pub(super) struct Demand {
     data: bool,
@@ -892,15 +936,7 @@ impl Project<'_> {
         options: &str,
     ) -> Result<Value, String> {
         let ctx = &self.module_contexts[&schema.origin];
-        let adapters = ctx.option_types.as_ref().map_or_else(
-            || "{}".to_owned(),
-            |p| {
-                format!(
-                    "((yaxLocalImport {}) {{ inherit lib; }})",
-                    quote(&ctx.root.as_ref().unwrap().join(p).to_string_lossy())
-                )
-            },
-        );
+        let adapters = option_adapters(ctx);
         let lib = scope_inputs("inputs.nixpkgs.lib", ctx);
         let batched = args.get("members").is_some();
         let driver = if batched {
