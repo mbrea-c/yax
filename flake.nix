@@ -105,6 +105,8 @@
             yax compile "$TMPDIR/entrypoints.yax"
             cp ${./tests/fixtures/row-parameters.yax} "$TMPDIR/rows.yax"
             yax compile "$TMPDIR/rows.yax"
+            cp ${./tests/fixtures/split-families.yax} "$TMPDIR/split.yax"
+            yax compile "$TMPDIR/split.yax"
             nix --extra-experimental-features 'nix-command flakes' eval --offline --impure --expr '
               let
                 lib = import ${nixpkgs}/lib;
@@ -135,6 +137,7 @@
                   (import (builtins.getEnv "TMPDIR" + "/rows.nix"))
                   { inventory = [ { name = "desktop"; users = []; } ]; }
                 ]; }).config.systems;
+                split = (lib.evalModules { modules = [ (import (builtins.getEnv "TMPDIR" + "/split.nix")) ]; }).config.systems;
                 rows = (lib.evalModules { modules = [ (import (builtins.getEnv "TMPDIR" + "/rows.nix")) ]; }).config.systems;
                 users = { manuel.userName = "manuel"; guest.userName = "guest"; };
                 hosts = fleet {
@@ -142,6 +145,10 @@
                   minikit = { label = "desktop"; users.manuel.userName = "manuel"; };
                 };
               in assert !(builtins.tryEval (builtins.attrNames duplicate)).success;
+              assert split.desktop.homes.alice.label == "alice@desktop";
+              assert split.desktop.homes.bob.label == "bob@desktop";
+              assert builtins.attrNames split.server.homes == [ "bob" ];
+              assert split.server.homes.bob.label == "bob@server";
               assert builtins.attrNames rows.desktop.accounts == [ "alice" "bob" ];
               assert rows.desktop.accounts.alice.enabled && rows.desktop.accounts.bob.enabled;
               assert rows.desktop.homes.alice.login == "alice" && rows.desktop.homes.bob.login == "bob";

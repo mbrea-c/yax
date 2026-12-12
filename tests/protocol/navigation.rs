@@ -7,6 +7,50 @@ fn token(text: &str, anchor: &str, name: &str) -> Value {
 }
 
 #[test]
+fn nested_family_navigation_follows_includes() {
+    let w = Workspace::new();
+    w.write(
+        "package.yax",
+        "pub namespace fleet; pub namespace feature; { outputs: i => {} }",
+    );
+    let fixture = include_str!("../fixtures/split-families.yax");
+    let (types, rest) = fixture.split_once("module HomesFeature").unwrap();
+    let (child, rest) = rest.split_once("module Person").unwrap();
+    let feature = format!("pub module HomesFeature{child}");
+    let fleet = format!("{types}module Person{rest}")
+        .replace("[HomesFeature]", "[pkg::feature::HomesFeature]");
+    w.write("feature.yax", &feature);
+    w.write("fleet.yax", &fleet);
+    let src = Url::from_file_path(w.0.join("feature.yax")).unwrap();
+    let dest = Url::from_file_path(w.0.join("fleet.yax")).unwrap();
+    let root = Url::from_directory_path(&w.0).unwrap();
+    let mut messages = vec![
+        json!({"id":0,"method":"initialize","params":{"rootUri":root.as_str(),"capabilities":{}}}),
+        open(&src, &feature),
+        request(
+            1,
+            "definition",
+            &src,
+            token(&feature, "in Systems", "Systems")["start"].clone(),
+        ),
+        request(
+            2,
+            "definition",
+            &src,
+            token(&feature, "requires { user }", "user")["start"].clone(),
+        ),
+    ];
+    messages.extend(shutdown());
+    let frames = session(&w, messages);
+    for (id, anchor, name) in [(1, "family Systems", "Systems"), (2, "param(user:", "user")] {
+        assert_eq!(
+            response(&frames, id)["result"],
+            json!({"uri":dest.as_str(),"range":token(&fleet,anchor,name)})
+        );
+    }
+}
+
+#[test]
 fn family_navigation_follows_selected_modules_and_unsaved_rows() {
     let w = Workspace::new();
     w.write(

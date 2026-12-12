@@ -1,7 +1,57 @@
 use super::*;
 
-// Only expressions whose meaning is independent of inventory values may be used
-// to inspect a foreign evaluator's option declarations.
+// An expression can be replayed for inspection when every inventory field
+// it actually reads is known. Never serialize an entire row (it can contain
+// module values, closures or unrelated runtime-only fields).
+#[derive(Clone)]
+pub(crate) struct SchemaExpr {
+    nix: String,
+    pub fields: BTreeSet<OptionPath>,
+}
+
+impl SchemaExpr {
+    pub(super) fn new(
+        expr: &Expr,
+        file: &Path,
+        params: &BTreeSet<String>,
+        inputs: SchemaInputs,
+    ) -> Option<Self> {
+        let nix = schema_expr_in(expr, file, params, inputs)?;
+        let mut fields = BTreeSet::new();
+        if !params.is_empty() {
+            let mut free = BTreeSet::new();
+            free_variables(expr, &mut free);
+            for (name, access) in free {
+                if params.contains(name) {
+                    let mut path = vec![name.to_owned()];
+                    if let Access::Field(keys, ..) = access {
+                        path.extend(keys.into_iter().map(str::to_owned));
+                    }
+                    fields.insert(path);
+                }
+            }
+        }
+        Some(Self { nix, fields })
+    }
+
+    pub(crate) fn bind(&self, values: &BTreeMap<OptionPath, String>) -> Option<String> {
+        if self.fields.is_empty() {
+            return Some(self.nix.clone());
+        }
+        let mut bindings = String::new();
+        for path in &self.fields {
+            let value = values.get(path)?;
+            let mut key = format!("schema_{}", path[0]);
+            for field in &path[1..] {
+                key.push('.');
+                key.push_str(&quote(field));
+            }
+            bindings.push_str(&format!("{key} = {value}; "));
+        }
+        Some(format!("(let {bindings}in {})", self.nix))
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct SchemaInputs<'a> {
     aliases: &'a BTreeMap<String, String>,
@@ -40,6 +90,10 @@ pub(super) fn schema_expr_in(
         let sub = |e| render(e, file, locals, inputs);
         match &expr.form {
             Form::String(s) => Some(quote(s)),
+            Form::Template { indented, parts } => render_template(*indented, parts, |x| {
+                render(x, file, locals, inputs).ok_or(())
+            })
+            .ok(),
             Form::Bool(b) => Some(b.to_string()),
             Form::Int(n) => Some(n.to_string()),
             Form::Var(n) if locals.contains(n) => Some(format!("schema_{n}")),
@@ -162,33 +216,40 @@ pub(super) fn schema_config(
     expr: &Expr,
     file: &Path,
     path: &mut OptionPath,
-    out: &mut Vec<(OptionPath, String)>,
+    out: &mut Vec<(OptionPath, SchemaExpr)>,
+    params: &BTreeSet<String>,
     inputs: SchemaInputs,
 ) {
-    if let Form::Let(defs, body) = &expr.form {
-        // Only lib and inputs can be free in a schema expression. A local
-        // binding of either name changes its meaning.
-        if !defs.iter().any(|(key, _)| {
-            matches!(key.name.as_str(), "lib" | "inputs") || inputs.aliases.contains_key(&key.name)
-        }) {
-            schema_config(body, file, path, out, inputs);
+    fn visit<'a>(
+        expr: &'a Expr,
+        path: &mut OptionPath,
+        scopes: &mut Vec<&'a [(AttributeKey, Expr)]>,
+        emit: &mut impl FnMut(&OptionPath, &Expr),
+    ) {
+        if let Form::Let(defs, body) = &expr.form {
+            scopes.push(defs);
+            visit(body, path, scopes, emit);
+            scopes.pop();
+        } else if let Form::Record(r) = &expr.form
+            && r.constructor.is_none()
+            && r.methods.is_empty()
+            && !r.fields.is_empty()
+        {
+            for (keys, value) in &r.fields {
+                let len = path.len();
+                path.extend(keys.iter().map(|k| k.name.clone()));
+                visit(value, path, scopes, emit);
+                path.truncate(len);
+            }
+        } else if !path.is_empty() {
+            emit(path, &option_expression(expr, scopes));
         }
-    } else if let Form::Record(r) = &expr.form
-        && r.constructor.is_none()
-        && r.methods.is_empty()
-        && !r.fields.is_empty()
-    {
-        for (keys, value) in &r.fields {
-            let len = path.len();
-            path.extend(keys.iter().map(|k| k.name.clone()));
-            schema_config(value, file, path, out, inputs);
-            path.truncate(len);
-        }
-    } else if !path.is_empty()
-        && let Some(nix) = schema_expr_in(expr, file, &BTreeSet::new(), inputs)
-    {
-        out.push((path.clone(), nix));
     }
+    visit(expr, path, &mut Vec::new(), &mut |path, expr| {
+        if let Some(value) = SchemaExpr::new(expr, file, params, inputs) {
+            out.push((path.clone(), value));
+        }
+    });
 }
 
 impl Checker<'_> {
@@ -488,7 +549,13 @@ impl Checker<'_> {
                 .evaluator
                 .as_ref()
                 .map(|e| {
-                    self.schema_expression(e, &local).ok_or_else(|| {
+                    SchemaExpr::new(
+                        e,
+                        self.path,
+                        &BTreeSet::new(),
+                        SchemaInputs::new(self.context, &local),
+                    )
+                    .ok_or_else(|| {
                         Error::at(
                             e.span.clone(),
                             "family evaluator needs a statically identifiable binding",
@@ -617,13 +684,14 @@ impl Checker<'_> {
             facts.families.insert(
                 f.name.name.clone(),
                 FamilyFacts {
+                    requires: Vec::new(),
                     row_selectors: Vec::new(),
                     inventory: Some((f.parameter.name.clone(), source_selection)),
                     row_types: BTreeMap::new(),
                     bindings: Vec::new(),
                     guarded: false,
                     entrypoint,
-                    parent: f.parent.as_ref().map(|n| n.name.clone()),
+                    parent: f.parent.clone(),
                     path,
                     params,
                     span: f.name.span.clone(),

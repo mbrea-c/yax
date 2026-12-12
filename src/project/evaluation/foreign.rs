@@ -571,28 +571,28 @@ impl Project<'_> {
         }
         for (node, _) in &instance.modules {
             let facts = &self.facts[node];
-            // Omitting an inventory-dependent package override would query a
-            // different package set. Carry this limitation into child schemas.
+            let settings: Vec<_> = facts
+                .static_config
+                .iter()
+                .filter_map(|(path, expr)| Some((path, expr.bind(&instance.row)?)))
+                .collect();
+            // Never certify a different package set when a runtime-only
+            // override could affect this schema or one of its children.
             for w in &facts.writes {
                 let affects_pkgs = matches!(w.path.first().map(String::as_str), Some("nixpkgs"))
                     || w.path
                         .starts_with(&["_module".into(), "args".into(), "pkgs".into()]);
-                if affects_pkgs
-                    && !facts
-                        .static_config
-                        .iter()
-                        .any(|(p, _)| w.path.starts_with(p))
-                {
+                if affects_pkgs && !settings.iter().any(|(p, _)| w.path.starts_with(p)) {
                     schema.dynamic_pkgs = Some((node.clone(), w.span.clone(), w.path.clone()));
                 }
             }
             let mut definitions = String::new();
-            for (path, value) in &self.facts[node].static_config {
+            for (path, value) in settings {
                 if (1..=path.len()).any(|n| instance.policies.contains_key(&path[..n])) {
                     continue;
                 }
                 let keys = path.iter().map(|k| quote(k)).collect::<Vec<_>>().join(".");
-                let value = scope_inputs(value, &self.module_contexts[&node.0]);
+                let value = scope_inputs(&value, &self.module_contexts[&node.0]);
                 let index = schema.config_values.len();
                 schema.config_values.push(value);
                 definitions.push_str(&format!("{keys} = yaxConfigValue {index}; "));

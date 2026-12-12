@@ -6,6 +6,7 @@ use super::*;
 pub(crate) enum Selection {
     #[default]
     Unknown,
+    Literal(String),
     Target(Node),
     Import(PathBuf),
     Variable(String),
@@ -104,6 +105,16 @@ impl Selection {
         }
     }
 
+    // Only a unique, statically known scalar may enter the schema evaluation.
+    // In particular, an unknown branch cannot be dropped in favor of a literal.
+    pub(crate) fn literal(&self, path: &[String]) -> Option<String> {
+        let value = path.iter().fold(self.clone(), |v, key| v.field(key));
+        match value {
+            Self::Literal(nix) => Some(nix),
+            _ => None,
+        }
+    }
+
     pub(crate) fn targets(&self, out: &mut BTreeSet<Node>) -> bool {
         match self {
             Self::Target(n) => {
@@ -135,6 +146,10 @@ impl Checker<'_> {
             return S::Target(node);
         }
         match &expr.form {
+            Form::String(s) => S::Literal(quote(s)),
+            Form::Bool(b) => S::Literal(b.to_string()),
+            Form::Int(i) => S::Literal(format!("({i})")),
+            Form::Float(f) => S::Literal(nix_float(*f)),
             Form::Import(p) if p.ends_with(".yax") => {
                 source_path(self.path, p, self.context.root.as_deref(), &expr.span)
                     .map(S::Import)

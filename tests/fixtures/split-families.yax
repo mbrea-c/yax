@@ -1,0 +1,37 @@
+struct User { login: str }
+struct Host { name: str, users: List<User> }
+
+module HomesFeature {
+  family Homes in Systems requires { user } {
+    path: homes[user.login],
+  }
+
+  to Homes {
+    options: { label: Opt::new(Str {}) },
+  }
+}
+
+module Person params(host: Host, user: User) to Homes {
+  label: "${user.login}@${host.name}",
+}
+
+module Fleet {
+  include [HomesFeature];
+
+  param(host: Host) from [
+    Host { name: "desktop", users: [User { login: "alice" }, User { login: "bob" }] },
+    Host { name: "server", users: [User { login: "bob" }] },
+  ];
+
+  param(user: User) requires { host } from host.users entrypoint Person;
+
+  family Systems requires { host } { path: systems[host.name] }
+
+  to Systems {
+    options: { homes: Opt::new(AttrsOfSubmodules {}) },
+  }
+
+  options: { systems: Opt::new(AttrsOfSubmodules {}) },
+}
+
+Fleet

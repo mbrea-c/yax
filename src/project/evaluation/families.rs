@@ -1,6 +1,10 @@
 use super::*;
 use crate::check::config::{FamilyFacts, selection::Selection};
 
+mod rows;
+
+type Row = BTreeMap<OptionPath, String>;
+
 #[derive(Clone)]
 pub(super) struct FamilyInstance {
     origin: Node,
@@ -11,7 +15,7 @@ pub(super) struct FamilyInstance {
     children: Vec<Self>,
     entries: BTreeMap<Node, Projection>,
     scopes: BTreeSet<String>,
-    row_groups: Vec<Vec<BTreeSet<Node>>>,
+    row_groups: BTreeSet<(BTreeSet<Node>, Row)>,
     row_params: BTreeMap<Node, Types>,
     lexical_modules: BTreeMap<Node, Types>,
 }
@@ -37,6 +41,7 @@ impl FamilyInstance {
 
 struct Variant {
     label: String,
+    row: Row,
     entry: Option<Node>,
     projected: BTreeSet<Node>,
     lifted: BTreeSet<Node>,
@@ -55,7 +60,7 @@ impl Project<'_> {
         destinations: &Destinations,
         report: &mut ReportFamily,
     ) -> Result<(), Diagnostic> {
-        if family.decl.row_selectors.is_empty() {
+        if family.decl.inventory.is_some() {
             return Ok(());
         }
         let mut rows = vec![env.clone()];
@@ -75,7 +80,20 @@ impl Project<'_> {
                 })
                 .collect();
         }
-        let mut variants = BTreeSet::new();
+        // Only retain scalar reads used for schema inspection.
+        let fields: BTreeSet<_> = self
+            .facts
+            .values()
+            .flat_map(|facts| {
+                facts
+                    .static_config
+                    .iter()
+                    .map(|(_, e)| e)
+                    .chain(facts.families.values().filter_map(|f| f.evaluator.as_ref()))
+                    .flat_map(|e| &e.fields)
+                    .filter(|path| family.decl.params.contains_key(&path[0]))
+            })
+            .collect();
         for row in rows {
             let mut combined = BTreeSet::from([BTreeSet::new()]);
             for s in &family.decl.row_selectors {
@@ -225,9 +243,17 @@ impl Project<'_> {
                         .collect();
                 }
             }
-            variants.extend(combined);
+            let values: Row = fields
+                .iter()
+                .filter_map(|path| {
+                    let value = row.get(&path[0])?.literal(&path[1..])?;
+                    Some(((*path).clone(), value))
+                })
+                .collect();
+            family
+                .row_groups
+                .extend(combined.into_iter().map(|nodes| (nodes, values.clone())));
         }
-        family.row_groups.push(variants.into_iter().collect());
         family.scopes.extend(destinations.keys().cloned());
         Ok(())
     }
@@ -311,7 +337,7 @@ impl Project<'_> {
         Ok(())
     }
 
-    fn entrypoint_variants(&self, family: &FamilyInstance) -> Vec<Variant> {
+    fn entrypoint_variants(&self, family: &FamilyInstance, inherited: &Row) -> Vec<Variant> {
         let mut groups = BTreeSet::new();
         groups.extend(family.optional_members.values().cloned());
         for child in &family.children {
@@ -327,11 +353,25 @@ impl Project<'_> {
                 .collect();
             combinations.extend(extra);
         }
-        for group in &family.row_groups {
-            combinations = combinations
-                .iter()
-                .flat_map(|a| group.iter().map(move |b| a.union(b).cloned().collect()))
-                .collect();
+        let mut expanded = BTreeSet::new();
+        if family.row_groups.is_empty() {
+            expanded.extend(combinations.into_iter().map(|nodes| (nodes, Row::new())));
+        } else {
+            for (nodes, row) in &family.row_groups {
+                if family.decl.parent.is_some()
+                    && inherited
+                        .iter()
+                        .any(|(path, value)| row.get(path) != Some(value))
+                {
+                    continue;
+                }
+                for extra in &combinations {
+                    expanded.insert((
+                        nodes.union(extra).cloned().collect::<BTreeSet<_>>(),
+                        row.clone(),
+                    ));
+                }
+            }
         }
         let mut entries: Vec<_> = family
             .entries
@@ -348,18 +388,19 @@ impl Project<'_> {
                 .map(|(_, id)| id.rsplit("::").next().unwrap_or(id));
             let label =
                 name.map_or_else(|| family.name.clone(), |n| format!("{}:{n}", family.name));
-            for combined in &combinations {
+            for (combined, row) in &expanded {
                 let mut lifted = combined.clone();
                 if let Some(bodies) = projection.and_then(|p| p.slots.get(&family.name)) {
                     lifted.extend(bodies.iter().cloned());
                 }
-                let label = if node.is_some() || combinations.len() > 1 {
+                let label = if node.is_some() || expanded.len() > 1 {
                     format!("{label}#{}", variants.len() + 1)
                 } else {
                     label.clone()
                 };
                 variants.push(Variant {
                     label,
+                    row: row.clone(),
                     entry: node.cloned(),
                     projected: projection.map(|p| p.modules.clone()).unwrap_or_default(),
                     lifted,
@@ -395,7 +436,7 @@ impl Project<'_> {
                             children: Vec::new(),
                             entries: Default::default(),
                             scopes: Default::default(),
-                            row_groups: Vec::new(),
+                            row_groups: BTreeSet::new(),
                             row_params: BTreeMap::new(),
                             lexical_modules: BTreeMap::new(),
                         },
@@ -415,6 +456,7 @@ impl Project<'_> {
                 }
             }
         }
+        self.compose_rows(instance, &mut declarations, report)?;
         for (node, name, body) in contributions {
             if let Some(family) = declarations.get_mut(&name.name) {
                 report(
@@ -473,7 +515,7 @@ impl Project<'_> {
             all: &BTreeMap<String, FamilyInstance>,
         ) -> Vec<FamilyInstance> {
             all.values()
-                .filter(|f| f.decl.parent.as_deref() == parent)
+                .filter(|f| f.decl.parent.as_ref().map(|p| p.name.as_str()) == parent)
                 .map(|f| {
                     let mut f = f.clone();
                     f.children = children(Some(&f.name), all);
@@ -484,7 +526,7 @@ impl Project<'_> {
         let mut roots = children(None, &declarations);
         if declarations
             .values()
-            .any(|f| f.decl.entrypoint.is_some() || !f.decl.row_selectors.is_empty())
+            .any(|f| f.decl.entrypoint.is_some() || f.decl.inventory.is_none())
         {
             let writes = instance
                 .writes
@@ -587,6 +629,14 @@ impl Project<'_> {
         instance: &mut Instance,
     ) -> Result<(), Diagnostic> {
         let roots = self.resolve_families(instance, &mut |_, _, _| {})?;
+        for (node, _) in &instance.modules {
+            instance.row_types.extend(
+                self.facts[node]
+                    .rows
+                    .iter()
+                    .map(|(n, r)| (n.clone(), r.ty.clone())),
+            );
+        }
         // Row entrypoints run in the evaluator declaring the inventory. Their
         // routed bodies are specialized independently in the destination below.
         let mut pending: Vec<_> = roots.iter().collect();
@@ -665,23 +715,15 @@ impl Project<'_> {
             }
             let family_label =
                 || format!("family {}::{}", self.facts[&f.origin].family_owner, f.name);
-            let schema = if let Some(expr) = &d.evaluator {
-                Some(foreign::Schema::new(
-                    &f.origin.0,
-                    scope_inputs(expr, &self.module_contexts[&f.origin.0]),
-                    family_label(),
-                ))
-            } else {
-                instance
-                    .schema
-                    .as_ref()
-                    .filter(|_| instance.foreign_destinations.contains(path))
-                    .map(|s| s.family_child(path, family_label()))
-            };
+            let schema = instance
+                .schema
+                .as_ref()
+                .filter(|_| instance.foreign_destinations.contains(path))
+                .map(|s| s.family_child(path, family_label()));
             if d.evaluator.is_none() {
                 args.insert("name".into(), Type::String);
             }
-            let variants = self.entrypoint_variants(&f);
+            let variants = self.entrypoint_variants(&f, &instance.row);
             let mut child = Instance {
                 family: true,
                 member_params: f.row_params.clone(),
@@ -707,12 +749,29 @@ impl Project<'_> {
                 .extend(f.members.into_iter().map(|n| (n, Some(args.clone()))));
             for Variant {
                 label,
+                row,
                 entry,
                 projected,
                 lifted,
             } in variants
             {
                 let mut variant = child.clone();
+                if let Some(expr) = &d.evaluator {
+                    let evaluator = expr.bind(&row).ok_or_else(|| {
+                        self.diagnostic(
+                            &f.origin,
+                            &d.span,
+                            "cannot inspect a family evaluator with runtime-dependent parameters"
+                                .into(),
+                        )
+                    })?;
+                    variant.schema = Some(foreign::Schema::new(
+                        &f.origin.0,
+                        scope_inputs(&evaluator, &self.module_contexts[&f.origin.0]),
+                        family_label(),
+                    ));
+                }
+                variant.row = row;
                 if let Some(node) = entry {
                     variant.modules.push((node, Some(args.clone())));
                 }

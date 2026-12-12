@@ -1,37 +1,15 @@
 use super::*;
 
-// A requirement closes over its dependencies. Its ordered closure is both the
-// static lexical environment and the order in which Nix enumerates instances.
-fn dependencies<'a>(
-    requirements: &[Parameter],
-    rows: &'a [RowParam],
-    visiting: &mut BTreeSet<String>,
-    order: &mut Vec<&'a RowParam>,
-) -> Result<()> {
+// An include can provide a requirement. Collect the local names now and
+// resolve the full dependency graph when we have the composition.
+fn dependencies(requirements: &[Parameter], rows: &[RowParam], names: &mut BTreeSet<String>) {
     for p in requirements {
-        let row = rows
-            .iter()
-            .find(|r| r.key.name == p.key.name)
-            .ok_or_else(|| {
-                Error::at(
-                    p.key.span.clone(),
-                    format!("unknown row parameter {}", p.key.name),
-                )
-            })?;
-        if order.iter().any(|r| r.key.name == row.key.name) {
-            continue;
+        if names.insert(p.key.name.clone())
+            && let Some(row) = rows.iter().find(|r| r.key.name == p.key.name)
+        {
+            dependencies(&row.requires, rows, names);
         }
-        if !visiting.insert(row.key.name.clone()) {
-            return Err(Error::at(
-                p.key.span.clone(),
-                format!("cyclic parameter dependency on {}", row.key.name),
-            ));
-        }
-        dependencies(&row.requires, rows, visiting, order)?;
-        visiting.remove(&row.key.name);
-        order.push(row);
     }
-    Ok(())
 }
 
 fn row_lambda(scope: &Types, body: &str) -> String {
@@ -53,13 +31,6 @@ fn strings<'a>(xs: impl IntoIterator<Item = &'a str>) -> String {
     )
 }
 
-struct Selector {
-    family: Option<String>,
-    requirements: Vec<String>,
-    facts: RowSelector,
-    nix: String,
-}
-
 impl Checker<'_> {
     pub(super) fn compile_rows(
         &mut self,
@@ -79,6 +50,12 @@ impl Checker<'_> {
                 return Err(Error::at(row.key.span.clone(), "duplicate row parameter"));
             }
         }
+        if let Some(spec) = self
+            .specialization
+            .and_then(|s| s.get(self.module_stack.last().unwrap()))
+        {
+            types.extend(spec.row_types.clone());
+        }
         for p in m
             .rows
             .iter()
@@ -86,7 +63,8 @@ impl Checker<'_> {
             .chain(m.routes.iter().flat_map(|r| &r.requires))
         {
             if let Some(a) = &p.annotation
-                && Some(&self.annotation(a)?) != types.get(&p.key.name)
+                && let Some(ty) = types.get(&p.key.name)
+                && self.annotation(a)? != *ty
             {
                 return Err(Error::at(
                     a.span.clone(),
@@ -97,14 +75,12 @@ impl Checker<'_> {
                 ));
             }
         }
-        let mut sources = BTreeMap::new();
-        let mut row_types = BTreeMap::new();
         let mut parameter_defs = String::new();
         let mut selectors = Vec::new();
-        let scope = |names: &[&RowParam]| {
+        let scope = |names: &BTreeSet<String>| {
             names
                 .iter()
-                .map(|r| (r.key.name.clone(), types[&r.key.name].clone()))
+                .map(|n| (n.clone(), types.get(n).cloned().unwrap_or(Type::Dyn)))
                 .collect::<Types>()
         };
         let local = |params: &Types| {
@@ -125,15 +101,29 @@ impl Checker<'_> {
                 .collect()
         };
         for r in &m.rows {
-            let mut deps = Vec::new();
-            dependencies(
-                &r.requires,
-                &m.rows,
-                &mut BTreeSet::from([r.key.name.clone()]),
-                &mut deps,
-            )?;
+            let mut deps = BTreeSet::new();
+            dependencies(&r.requires, &m.rows, &mut deps);
+            if deps.contains(&r.key.name) {
+                return Err(Error::at(
+                    r.key.span.clone(),
+                    format!("cyclic parameter dependency on {}", r.key.name),
+                ));
+            }
             let params = scope(&deps);
             let expected = Type::List(Box::new(types[&r.key.name].clone()));
+            let mut free = BTreeSet::new();
+            free_variables(&r.source, &mut free);
+            if let Some((name, _)) = free.into_iter().find(|(name, _)| {
+                types.contains_key(*name) && !deps.contains(*name) && !env.contains_key(*name)
+            }) {
+                return Err(Error::at(
+                    r.source.span.clone(),
+                    format!(
+                        "unknown row parameter {name} in the requirements of {}",
+                        r.key.name
+                    ),
+                ));
+            }
             let source = self.expr_expected(&r.source, &local(&params), Some(&expected))?;
             let empty = matches!(&r.source.form,Form::List(xs) if xs.is_empty());
             if !empty && source.ty != Type::Dyn && !satisfies(&expected, &source.ty)
@@ -154,22 +144,24 @@ impl Checker<'_> {
                 "{} = {{ source = {}; parents = {}; }}; ",
                 quote(&r.key.name),
                 row_lambda(&params, &source.nix),
-                strings(deps.iter().map(|p| p.key.name.as_str()))
+                strings(r.requires.iter().map(|p| p.key.name.as_str()))
             ));
-            let mut available = params.clone();
-            available.insert(r.key.name.clone(), types[&r.key.name].clone());
-            row_types.insert(r.key.name.clone(), available);
-            sources.insert(
+            facts.rows.insert(
                 r.key.name.clone(),
-                self.selection(&r.source).in_scope(&symbols(&params)),
+                RowFacts {
+                    ty: types[&r.key.name].clone(),
+                    span: r.key.span.clone(),
+                    requires: r.requires.iter().map(|p| p.key.clone()).collect(),
+                    source: self.selection(&r.source).in_scope(&symbols(&params)),
+                },
             );
         }
-        let make_selector = |this: &mut Self,
-                             expr: &Expr,
-                             deps: &[&RowParam],
-                             family: Option<&str>,
-                             condition: &str|
-         -> Result<Selector> {
+        let mut make_selector = |this: &mut Self,
+                                 expr: &Expr,
+                                 deps: &BTreeSet<String>,
+                                 family: Option<&str>,
+                                 condition: &str|
+         -> Result<()> {
             let params = scope(deps);
             let value = this.expr(expr, &local(&params))?;
             if !accepts(&Type::Module, &value.ty) {
@@ -178,59 +170,72 @@ impl Checker<'_> {
                     format!("entrypoint expects Module, found {}", value.ty),
                 ));
             }
-            let requirements = deps.iter().map(|r| r.key.name.clone()).collect::<Vec<_>>();
-            let bindings = requirements
-                .iter()
-                .map(|n| (n.clone(), sources[n].clone()))
-                .collect();
             let selector = this.selection(expr).in_scope(&symbols(&params));
             let nix = format!(
                 "{{ id = {}; family = {}; requires = {}; when = {condition}; entry = {}; }}",
                 quote(&format!(":entry:{}", expr.span.start)),
                 family.map(quote).unwrap_or_else(|| "null".into()),
-                strings(requirements.iter().map(String::as_str)),
+                strings(deps.iter().map(String::as_str)),
                 row_lambda(&params, &value.nix)
             );
-            Ok(Selector {
+            selectors.push(nix);
+            facts.selectors.push(RowSelector {
                 family: family.map(str::to_owned),
-                requirements,
-                facts: RowSelector {
-                    bindings,
-                    params,
-                    selector,
-                    span: expr.span.clone(),
-                    local: false,
-                    many: false,
-                    neutral: family.is_none(),
-                    optional: false,
-                },
-                nix,
-            })
+                bindings: Vec::new(),
+                params,
+                selector,
+                span: expr.span.clone(),
+                local: false,
+                many: false,
+                neutral: family.is_none(),
+                optional: false,
+            });
+            Ok(())
         };
         for r in &m.rows {
             if let Some(entry) = &r.entrypoint {
-                let mut deps = Vec::new();
-                dependencies(&r.requires, &m.rows, &mut BTreeSet::new(), &mut deps)?;
-                deps.push(r);
-                selectors.push(make_selector(self, entry, &deps, None, "(_: true)")?);
+                let mut deps = BTreeSet::new();
+                dependencies(&r.requires, &m.rows, &mut deps);
+                deps.insert(r.key.name.clone());
+                make_selector(self, entry, &deps, None, "(_: true)")?;
             }
         }
-        let mut descriptors = BTreeMap::new();
+        let mut families = String::new();
         for f in &m.routes {
-            if descriptors.contains_key(&f.name.name) || facts.families.contains_key(&f.name.name) {
+            if facts.families.contains_key(&f.name.name) {
                 return Err(Error::at(
                     f.name.span.clone(),
                     "duplicate family declaration",
                 ));
             }
-            let mut deps = Vec::new();
-            for enclosing in m.route_chain(f)? {
-                dependencies(
-                    &enclosing.requires,
-                    &m.rows,
-                    &mut BTreeSet::new(),
-                    &mut deps,
-                )?;
+            let mut deps = BTreeSet::new();
+            let chain = m.route_chain(f)?;
+            for enclosing in &chain {
+                dependencies(&enclosing.requires, &m.rows, &mut deps);
+            }
+            // Names inherited from a parent in another module are not in
+            // this file's lexical environment. Bind them from the row here,
+            // then require proof of their membership in the composed scope.
+            if chain[0].parent.is_some()
+                || deps
+                    .iter()
+                    .any(|n| !m.rows.iter().any(|r| &r.key.name == n))
+            {
+                let mut free = BTreeSet::new();
+                for expr in f
+                    .condition
+                    .iter()
+                    .chain([&f.key])
+                    .chain(&f.evaluator)
+                    .chain(&f.entrypoint)
+                {
+                    free_variables(expr, &mut free);
+                }
+                deps.extend(
+                    free.into_iter()
+                        .filter(|(name, _)| !env.contains_key(*name))
+                        .map(|(name, _)| name.to_owned()),
+                );
             }
             let params = scope(&deps);
             let local = local(&params);
@@ -242,7 +247,7 @@ impl Checker<'_> {
                 "(_: true)".into()
             };
             if let Some(expr) = &f.entrypoint {
-                selectors.push(make_selector(self, expr, &deps, Some(&f.name.name), &when)?);
+                make_selector(self, expr, &deps, Some(&f.name.name), &when)?;
             }
             let key = self.expr(&f.key, &local)?;
             expect(&Type::String, &key, &f.key.span)?;
@@ -253,7 +258,13 @@ impl Checker<'_> {
                     Type::List(Box::new(Type::Dyn)),
                 )]));
                 call_result(&v.ty, &domain, &expr.span, &expr.span)?;
-                let schema = self.schema_expression(expr, &local).ok_or_else(|| {
+                let schema = families::SchemaExpr::new(
+                    expr,
+                    self.path,
+                    &deps,
+                    families::SchemaInputs::new(self.context, &local),
+                )
+                .ok_or_else(|| {
                     Error::at(
                         expr.span.clone(),
                         "family evaluator needs a statically identifiable binding",
@@ -271,15 +282,13 @@ impl Checker<'_> {
             let parent = f.parent.as_ref().map(|p| p.name.clone());
             let decl = FamilyFacts {
                 inventory: None,
-                row_types: row_types.clone(),
-                bindings: deps
-                    .iter()
-                    .map(|r| (r.key.name.clone(), sources[&r.key.name].clone()))
-                    .collect(),
+                requires: f.requires.iter().map(|p| p.key.clone()).collect(),
+                row_types: BTreeMap::new(),
+                bindings: Vec::new(),
                 guarded: f.condition.is_some(),
                 entrypoint: None,
                 row_selectors: Vec::new(),
-                parent: parent.clone(),
+                parent: f.parent.clone(),
                 path: path.clone(),
                 params: params.clone(),
                 span: f.name.span.clone(),
@@ -292,41 +301,17 @@ impl Checker<'_> {
                     .as_deref()
                     .map(quote)
                     .unwrap_or_else(|| "null".into()),
-                strings(deps.iter().map(|r| r.key.name.as_str())),
+                strings(f.requires.iter().map(|r| r.key.name.as_str())),
                 row_lambda(&params, &key.nix)
             );
-            descriptors.insert(f.name.name.clone(), (decl, attr));
-        }
-        let mut families = String::new();
-        for f in &m.routes {
-            let (mut decl, attr) = descriptors[&f.name.name].clone();
             let name = quote(&f.name.name);
-            let mut indexes = Vec::new();
-            for (i, s) in selectors.iter().enumerate() {
-                let subset = s.requirements.iter().all(|n| decl.params.contains_key(n));
-                let mut selector = s.facts.clone();
-                selector.local = s.family.as_ref() == Some(&f.name.name);
-                selector.many = !subset;
-                selector.optional =
-                    !selector.local && s.family.as_ref().is_some_and(|n| descriptors[n].0.guarded);
-                decl.row_selectors.push(selector);
-                indexes.push(format!("(builtins.elemAt selectors {i})"));
-            }
-            let children = strings(
-                m.routes
-                    .iter()
-                    .filter(|c| c.parent.as_ref().is_some_and(|p| p.name == f.name.name))
-                    .map(|c| c.name.name.as_str()),
-            );
-            families.push_str(&format!(
-                "{name} = {{ {attr} children = {children}; selectors = [ {} ]; }}; ",
-                indexes.join(" ")
-            ));
+            families.push_str(&format!("{name} = {{ {attr} }}; "));
             options.push(format!("{{ __yaxFamilies.{name} = {whole}.lib.mkOption {{ type = {whole}.lib.types.listOf {whole}.lib.types.raw; default = []; internal = true; }}; }}"));
             facts.families.insert(f.name.name.clone(), decl);
         }
-        configs.push(format!("(let selectors = [ {} ]; in ({}) {{ lib = {whole}.lib; ownerArgs = {whole}; registry = {whole}.config.__yaxFamilies; parameters = {{ {parameter_defs} }}; families = {{ {families} }}; }})",
-            selectors.into_iter().map(|s|s.nix).collect::<Vec<_>>().join(" "),include_str!("rows.nix")));
+        options.push(format!("{{ __yaxRoutes = {whole}.lib.mkOption {{ type = {whole}.lib.types.listOf {whole}.lib.types.raw; internal = true; }}; }}"));
+        configs.push(format!("({}) {{ lib = {whole}.lib; ownerArgs = {whole}; registry = {whole}.config.__yaxFamilies; parameters = {{ {parameter_defs} }}; families = {{ {families} }}; selectors = [ {} ]; }}",
+            include_str!("rows.nix"), selectors.join(" ")));
         Ok(())
     }
 }

@@ -45,6 +45,8 @@ struct Instance {
     family: bool,
     params: Option<Types>,
     member_params: BTreeMap<Node, Types>,
+    row: BTreeMap<OptionPath, String>,
+    row_types: Types,
     evaluated_output: bool,
     templates: BTreeMap<(OptionPath, String), Instance>,
     projected: BTreeMap<Node, BTreeSet<String>>,
@@ -593,6 +595,7 @@ impl Project<'_> {
                 .unwrap_or_default();
             if outer.is_empty()
                 && facts.families.is_empty()
+                && facts.rows.is_empty()
                 && (facts.params.is_empty()
                     || (instance.params.is_none() && !instance.member_params.contains_key(node)))
                 && (facts.requested.is_empty()
@@ -608,6 +611,7 @@ impl Project<'_> {
                 continue;
             }
             let spec = Specialization {
+                row_types: instance.row_types.clone(),
                 params: instance
                     .member_params
                     .get(node)

@@ -27,6 +27,29 @@ pub(crate) fn nix_float(n: f64) -> String {
     format!("({repr})")
 }
 
+fn render_template<E>(
+    indented: bool,
+    parts: &[StringPart],
+    mut expression: impl FnMut(&Expr) -> std::result::Result<String, E>,
+) -> std::result::Result<String, E> {
+    let delim = if indented { "''" } else { "\"" };
+    let mut code = delim.to_owned();
+    for part in parts {
+        match part {
+            StringPart::Text(t) if indented => code.push_str(t),
+            // A trailing dollar must not swallow the next interpolation.
+            StringPart::Text(t) => code.push_str(&escaped_string(t).replace('$', "\\$")),
+            StringPart::Expression(x) => {
+                code.push_str("${");
+                code.push_str(&expression(x)?);
+                code.push('}');
+            }
+        }
+    }
+    code.push_str(delim);
+    Ok(code)
+}
+
 fn escaped_string(s: &str) -> String {
     s.replace('\\', "\\\\")
         .replace('\n', "\\n")
@@ -1583,6 +1606,7 @@ pub struct Compiled {
 pub struct Checker<'a> {
     std_methods: BTreeMap<String, (Type, String)>,
     module_stack: Vec<usize>,
+    schema_params: BTreeSet<String>,
     config_reads: Vec<BTreeSet<config::OptionPath>>,
     facts: BTreeMap<usize, config::Facts>,
     module_types: BTreeMap<(usize, usize), Type>,
@@ -1662,6 +1686,7 @@ impl<'a> Checker<'a> {
         let mut c = Self {
             std_methods: BTreeMap::new(),
             module_stack: Vec::new(),
+            schema_params: BTreeSet::new(),
             config_reads: Vec::new(),
             module_outputs,
             module_types: BTreeMap::new(),
@@ -1911,31 +1936,16 @@ impl<'a> Checker<'a> {
             Bool(b) => (Type::Bool, b.to_string()),
             String(s) => (Type::String, quote(s)),
             Template { indented, parts } => {
-                let delim = if *indented { "''" } else { "\"" };
-                let mut code = delim.to_owned();
-                for part in parts {
-                    match part {
-                        StringPart::Text(t) if *indented => code.push_str(t),
-                        StringPart::Text(t) => {
-                            // Escape dollars even at a fragment boundary, where a
-                            // trailing dollar could otherwise swallow the next hole.
-                            code.push_str(&escaped_string(t).replace('$', "\\$"));
-                        }
-                        StringPart::Expression(x) => {
-                            let v = self.expr(x, env)?;
-                            if !interpolatable(&v.ty) {
-                                return Err(Error::at(
-                                    x.span.clone(),
-                                    format!("cannot interpolate {} into a string", v.ty),
-                                ));
-                            }
-                            code.push_str("${");
-                            code.push_str(&v.nix);
-                            code.push('}');
-                        }
+                let code = render_template(*indented, parts, |x| {
+                    let v = self.expr(x, env)?;
+                    if !interpolatable(&v.ty) {
+                        return Err(Error::at(
+                            x.span.clone(),
+                            format!("cannot interpolate {} into a string", v.ty),
+                        ));
                     }
-                }
-                code.push_str(delim);
+                    Ok(v.nix)
+                })?;
                 (Type::String, code)
             }
             Path(p) => (

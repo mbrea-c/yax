@@ -152,13 +152,15 @@ pub(crate) struct Facts {
     pub span: Span,
     pub defaults: Vec<(OptionPath, Selection)>,
     pub families: BTreeMap<String, FamilyFacts>,
+    pub rows: BTreeMap<String, RowFacts>,
+    pub selectors: Vec<RowSelector>,
     pub family_owner: String,
     pub contributions: Vec<(AttributeKey, Node)>,
     pub contribution_captures: BTreeMap<Node, BTreeSet<String>>,
     pub typed_options: BTreeMap<OptionPath, Type>,
     pub policy_writes: BTreeMap<OptionPath, (String, Type)>,
     pub foreign: Vec<(Span, Option<String>)>,
-    pub static_config: Vec<(OptionPath, String)>,
+    pub static_config: Vec<(OptionPath, families::SchemaExpr)>,
     pub schema_options: BTreeMap<OptionPath, String>,
     pub evaluator: Option<String>,
     pub evaluator_label: String,
@@ -178,7 +180,16 @@ pub(crate) struct Facts {
     pub reads: BTreeSet<OptionPath>,
 }
 #[derive(Clone)]
+pub(crate) struct RowFacts {
+    pub ty: Type,
+    pub span: Span,
+    pub requires: Vec<AttributeKey>,
+    pub source: Selection,
+}
+
+#[derive(Clone)]
 pub(crate) struct RowSelector {
+    pub family: Option<String>,
     pub bindings: Vec<(String, Selection)>,
     pub params: Types,
     pub selector: Selection,
@@ -190,21 +201,23 @@ pub(crate) struct RowSelector {
 }
 #[derive(Clone)]
 pub(crate) struct FamilyFacts {
+    pub requires: Vec<AttributeKey>,
     pub row_selectors: Vec<RowSelector>,
     pub inventory: Option<(String, Selection)>,
     pub row_types: BTreeMap<String, Types>,
     pub bindings: Vec<(String, Selection)>,
     pub guarded: bool,
     pub entrypoint: Option<(Selection, Span)>,
-    pub parent: Option<String>,
+    pub parent: Option<AttributeKey>,
     pub path: OptionPath,
     pub params: Types,
     pub span: Span,
-    pub evaluator: Option<String>,
+    pub evaluator: Option<families::SchemaExpr>,
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct Specialization {
+    pub row_types: Types,
     pub params: Option<Types>,
     pub args: Option<Types>,
     pub config: Option<Type>,
@@ -418,6 +431,11 @@ impl Checker<'_> {
                 .collect(),
             ..Default::default()
         };
+        let outer_params = self.schema_params.clone();
+        self.schema_params.extend(facts.params.iter().cloned());
+        self.schema_params.retain(|k| {
+            !facts.requested.contains(k) && !m.pattern.alias.as_ref().is_some_and(|a| a.name == *k)
+        });
         if let Some(a) = &m.contract {
             let ty = self.annotation(a)?;
             facts.contract = Some(argument_fields(&ty, &a.span)?);
@@ -614,6 +632,7 @@ impl Checker<'_> {
             self.path,
             &mut Vec::new(),
             &mut facts.static_config,
+            &self.schema_params,
             families::SchemaInputs::new(self.context, &local),
         );
         let mut config = config.nix;
@@ -683,6 +702,7 @@ impl Checker<'_> {
                 ),
             ),
         };
+        self.schema_params = outer_params;
         self.module_stack.pop();
         let reads = self.config_reads.pop().unwrap();
         if !facts.params.contains("config") {

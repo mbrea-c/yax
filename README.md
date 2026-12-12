@@ -471,6 +471,18 @@ into scope, so the home uses the current host's users. The expression in
 brackets supplies a string key. Each key must be unique within its enclosing
 family instance.
 
+An included module can declare `family Homes in Systems requires { user }`
+even when the including module declares `Systems` and `user`. Yax resolves
+parents and parameter types across the composition and reports missing
+declarations, duplicates and cycles.
+
+When inspecting Nix options, Yax can use known inventory fields in settings
+like `home.homeDirectory: "/home/${user.login}"` and
+`nixpkgs.system: host.system`. Two entries using the same module can therefore
+select different platforms. If a setting that determines the package set
+depends on an unknown runtime value, Yax still rejects checks that need that
+package set.
+
 A parameter entrypoint routes its definitions with `to`. For example,
 this module creates a NixOS account for the user who selected it. It also
 enables Git in that user's home when the fleet creates one.

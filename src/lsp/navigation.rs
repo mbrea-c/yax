@@ -34,7 +34,7 @@ fn node(path: &Path, span: &Span) -> Node {
 }
 
 impl Navigation {
-    fn link(&mut self, path: &Path, span: &Span, target: Node) {
+    fn occurrence(&mut self, path: &Path, span: &Span) -> &mut Occurrence {
         let occurrence = self
             .files
             .entry(path.into())
@@ -42,7 +42,11 @@ impl Navigation {
             .entry(span.start)
             .or_default();
         occurrence.end = span.end;
-        occurrence.targets.insert(target);
+        occurrence
+    }
+
+    fn link(&mut self, path: &Path, span: &Span, target: Node) {
+        self.occurrence(path, span).targets.insert(target);
     }
 
     fn declare(&mut self, path: &Path, span: &Span, signature: String) {
@@ -74,6 +78,9 @@ impl Navigation {
         {
             if let Some(target) = rows.get(&req.key.name) {
                 self.link(path, &req.key.span, node(path, &target.span));
+            } else {
+                pending.external.insert(node(path, &req.key.span));
+                self.occurrence(path, &req.key.span);
             }
         }
         for parent in m
@@ -84,6 +91,9 @@ impl Navigation {
         {
             if let Some(target) = families.get(&parent.name) {
                 self.link(path, &parent.span, node(path, &target.span));
+            } else {
+                pending.external.insert(node(path, &parent.span));
+                self.occurrence(path, &parent.span);
             }
         }
         for f in &m.routes {
@@ -136,12 +146,7 @@ impl Navigation {
                 self.link(path, &k.span, node(path, &target.span));
             }
             // Remember the token even for an independently authored contribution.
-            self.files
-                .entry(path.into())
-                .or_default()
-                .entry(k.span.start)
-                .or_default()
-                .end = k.span.end;
+            self.occurrence(path, &k.span);
             if let Form::Module(inner) = &body.form {
                 pending.contributions.insert(
                     node(path, &k.span),
@@ -297,7 +302,9 @@ impl Navigation {
             let ctx = provider.as_deref().unwrap_or(&project.context);
             nav.index_file(&file_path, &source, &file, Some(ctx), &mut pending);
         }
-        if !pending.contributions.is_empty() && !pending.parameters.is_empty() {
+        if !pending.external.is_empty()
+            || (!pending.contributions.is_empty() && !pending.parameters.is_empty())
+        {
             for ((path, offset), targets) in project.family_links(&files) {
                 if let Some(o) = nav.files.get_mut(&path).and_then(|f| f.get_mut(&offset)) {
                     o.targets.extend(targets);

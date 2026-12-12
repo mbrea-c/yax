@@ -628,16 +628,11 @@ impl ConfigModule {
     pub fn route_chain<'a>(&'a self, route: &'a RowFamily) -> Result<Vec<&'a RowFamily>> {
         let mut chain = vec![route];
         while let Some(parent) = chain.last().and_then(|r| r.parent.as_ref()) {
-            let next = self
-                .routes
-                .iter()
-                .find(|r| r.name.name == parent.name)
-                .ok_or_else(|| {
-                    Error::at(
-                        parent.span.clone(),
-                        "unknown enclosing parameterized family",
-                    )
-                })?;
+            // An included module can declare the rest of this chain.
+            // The composition checks missing parents and cross-module cycles.
+            let Some(next) = self.routes.iter().find(|r| r.name.name == parent.name) else {
+                break;
+            };
             if chain.iter().any(|r| r.name.name == next.name.name) {
                 return Err(Error::at(parent.span.clone(), "cyclic family nesting"));
             }

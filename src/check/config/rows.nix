@@ -1,13 +1,24 @@
 # Instantiate dependencies in topological order, reusing the enclosing row.
-{
+local@{
   lib,
   registry,
   ownerArgs,
-  parameters,
-  families,
+  ...
 }:
 let
+  # Root paths are lexical. Consult the composed registry only inside a
+  # destination's value, so enumerating config never forces config itself.
+  declarations = ownerArgs.config.__yaxRoutes;
+  combine = key: builtins.foldl' (a: d: a // d.${key}) { } declarations;
+  parameters = combine "parameters";
+  families = combine "families";
   names = builtins.attrNames families;
+  closure = keys: lib.unique (builtins.concatMap (n: closure parameters.${n}.parents ++ [ n ]) keys);
+  requirements = f: (if f.parent == null then [ ] else requirements families.${f.parent}) ++ f.requires;
+  selectors = builtins.concatMap (d: map (s: s // {
+    inherit (d) ownerArgs;
+    requires = if s.family == null then s.requires else requirements families.${s.family};
+  }) d.selectors) declarations;
   expand =
     row: required:
     builtins.foldl' (
@@ -30,7 +41,7 @@ let
             };
           }) (builtins.length values)
       ) rows
-    ) [ row ] required;
+    ) [ row ] (closure required);
 
   # Each traversal visits an import graph for a particular selection. Keep its
   # edges per row, but key actual settings only by the parameters they consume.
@@ -74,7 +85,7 @@ let
         if !(builtins.hasAttr name families) then
           throw ("unknown Yax family " + name)
         else if
-          builtins.all (n: builtins.hasAttr n row.values) families.${name}.requires
+          builtins.all (n: builtins.hasAttr n row.values) (requirements families.${name})
           && !(families.${name}.when row.values)
         then
           [ ]
@@ -102,9 +113,9 @@ let
     };
 
   route =
-    inherited: name:
+    inherited: name: f:
     let
-      f = families.${name};
+      children = builtins.filter (n: families.${n}.parent == name) names;
       entries = map (
         row:
         let
@@ -115,26 +126,25 @@ let
               r:
               if s.when r.values then
                 [
-                  (project r name (s.family == name) (if s.family == null then ownerArgs else null) (s.id + builtins.toJSON (map (n: r.indices.${n}) s.requires)) (
+                  (project r name (s.family == name) (if s.family == null then s.ownerArgs else null) (s.id + builtins.toJSON (map (n: r.indices.${n}) s.requires)) (
                     s.entry r.values
                   ))
                 ]
               else
                 [ ]
             ) (expand row s.requires)
-          ) f.selectors;
+          ) selectors;
           body = { ... }: {
             imports =
               builtins.concatMap (
                 s:
                 let
                   needed = if builtins.isAttrs s.value then s.value.__yaxParamNames or [ ] else [ ];
-                  required = builtins.concatMap (n: parameters.${n}.parents ++ [ n ]) needed;
                 in
-                map (r: project r name true null s.origin s.value) (expand row required)
+                map (r: project r name true null s.origin s.value) (expand row needed)
               ) registry.${name}
               ++ selected;
-            config = lib.mkMerge (map (route row) f.children);
+            config = lib.mkMerge (map (n: route row n families.${n}) children);
           };
         in
         {
@@ -156,8 +166,9 @@ let
     lib.setAttrByPath f.path values;
 in
 lib.mkMerge (
-  map (route {
+  [ { __yaxRoutes = [ local ]; } ]
+  ++ lib.mapAttrsToList (route {
     indices = { };
     values = { };
-  }) (builtins.filter (n: families.${n}.parent == null) names)
+  }) (lib.filterAttrs (_: f: f.parent == null) local.families)
 )

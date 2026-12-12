@@ -778,6 +778,118 @@ fn dependent_list_parameters_check_each_contribution_in_its_destination() {
 }
 
 #[test]
+fn foreign_schemas_use_the_inventory_of_each_selected_module() {
+    let w = Workspace::new();
+    w.write(
+        "eval.nix",
+        r#"{ modules, platform ? null }:
+      let
+        lib = {
+          mkForce = x: x;
+          mkOption = o: o // { _type = "option"; };
+          types = { raw.name = "raw"; package.check = x: x.type or "" == "derivation"; };
+        };
+        pkgs.hello.type = "derivation";
+        parts = map (m: m { inherit lib pkgs; }) modules;
+        collect = key: builtins.foldl' (a: m: a // (m.${key} or {})) {} parts;
+        config = collect "config";
+        system = config.nixpkgs.system;
+        login = config.home.username;
+        str = { _type = "option"; type = { name = "str"; check = builtins.isString; }; };
+      in assert config.home.homeDirectory == "/home/${login}";
+         assert platform == null || platform == system;
+         assert (login == "alice" && system == "linux") || (login == "bob" && system == "darwin");
+         { options = collect "options" // {
+           home = { username = str; homeDirectory = str; };
+           nixpkgs.system = str;
+           package = { _type = "option"; type = { name = "package"; check = _: true; }; };
+         }; }"#,
+    );
+    let src = r#"import type { Value } from input::std::options;
+    struct Home { login: str, system: str }
+    module Person params(home: Home) to Homes({ pkgs, ... }) {
+      home.username: home.login,
+      home.homeDirectory: "/home/${home.login}",
+      nixpkgs.system: home.system,
+      package: pkgs.hello,
+    }
+    module Fleet({ config, ... }) {
+      param(home: Home) from config.inventory entrypoint Person;
+      family Homes requires { home } {
+        path: homes[home.login],
+        evaluate: import ./eval.nix,
+      }
+      options: { inventory: Value<List<Home>> {}, homes: Value<Attrs<any>> {} },
+      config: { inventory: [
+        Home { login: "alice", system: "linux" },
+        Home { login: "bob", system: "darwin" },
+      ] },
+    }
+    Fleet"#;
+    let check = |text: &str| {
+        w.write("fleet.yax", text);
+        w.cli(&["check", "fleet.yax", "--module", "Fleet"])
+    };
+    ok(check(src));
+    ok(check(&src.replace(
+        "evaluate: import ./eval.nix",
+        "evaluate: args => (import ./eval.nix)({ modules: args.modules, platform: home.system })",
+    )));
+    fails(
+        check(&src.replace("\"darwin\"", "\"wrong\"")),
+        "cannot inspect option declarations",
+    );
+    fails(
+        check(&src.replace("home.system,", "pkgs.system,")),
+        "runtime-dependent definition of nixpkgs.system",
+    );
+}
+
+#[test]
+fn nested_families_resolve_the_enclosing_composition() {
+    let w = Workspace::new();
+    let src = include_str!("fixtures/split-families.yax");
+    let check = |text: &str| {
+        w.write("fleet.yax", text);
+        w.cli(&["check", "fleet.yax", "--module", "Fleet"])
+    };
+    ok(check(src));
+    let inherited = src.replace("homes[user.login]", "homes[host.name + user.login]");
+    ok(check(&inherited));
+    fails(
+        check(&inherited.replace("host.name +", "host.typo +")),
+        "typo",
+    );
+    fails(
+        check(&inherited.replace("host.name +", "other.name +")),
+        "unknown row parameter other",
+    );
+    fails(
+        check(&src.replace("in Systems", "in Missing")),
+        "unknown enclosing parameterized family Missing",
+    );
+    fails(
+        check(&src.replace(
+            "family Systems requires",
+            "family Systems in Homes requires",
+        )),
+        "cyclic family nesting",
+    );
+    fails(
+        check(&src.replace("homes[user.login]", "homes[user.typo]")),
+        "typo",
+    );
+    fails(
+        check(&src.replace("homes[user.login]", "typo[user.login]")),
+        "declared keyed submodule",
+    );
+    fails(
+        check(&src.replace("requires { user }", "requires { user: str }")),
+        "requirement type",
+    );
+}
+
+#[test]
 fn foreign_keyed_destinations_come_from_the_evaluators_imports() {
     let w = Workspace::new();
     // A tiny evaluator with the same public options API as lib.evalModules.
