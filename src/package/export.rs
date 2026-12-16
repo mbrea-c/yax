@@ -9,7 +9,7 @@ const OWNED: &str = ".generated-by-yax";
 fn ioerr(e: io::Error) -> String {
     e.to_string()
 }
-fn encoded(id: &str) -> String {
+pub(super) fn encoded(id: &str) -> String {
     if id.is_empty() {
         return "root".into();
     }
@@ -59,6 +59,7 @@ struct Prepared {
     tree: PathBuf,
     lock: Lock,
     publish: bool,
+    outputs: Type,
 }
 fn nix_target(graph: &Graph, id: &str) -> Option<String> {
     let (owner, suffix) = graph.external_target(id)?;
@@ -170,7 +171,9 @@ fn snapshot_package(root: &Path, update: Option<&[String]>) -> Result<Stage> {
         }
         let mut args = String::new();
         for (name, child) in &n.edges {
-            let provider = if let Some(path) = nix_target(&graph, child) {
+            let provider = if let Some(binding) = graph.custom.get(child) {
+                binding.expression.clone()
+            } else if let Some(path) = nix_target(&graph, child) {
                 let name = fname(&edge(id, name));
                 if name != path {
                     wrapper.push_str(&format!(
@@ -298,6 +301,31 @@ fn snapshot_package(root: &Path, update: Option<&[String]>) -> Result<Stage> {
     if update.is_none() && root.join("yax.lock").exists() && existing_nix != graph.lock.nix {
         return Err("Nix flake inputs changed. Run yax lock to record their pins".into());
     }
+    // The provider inspected the prefetched tree. Nix must build from that
+    // exact tree, including when an existing flake lock is reused.
+    for id in reachable.iter().filter(|id| graph.raw_source(id)) {
+        let node = graph
+            .lock
+            .nix_input(id)
+            .ok_or_else(|| format!("{id}: missing source input in the Nix lock"))?;
+        if let Some(pin) = graph.releases.get(id) {
+            if node["flake"] != false
+                || node["locked"]["type"] != "tarball"
+                || node["locked"]["narHash"] != pin.hash
+                || node["locked"]["url"] != pin.url
+            {
+                return Err(format!("{id}: crates.io release and Nix lock disagree"));
+            }
+            continue;
+        }
+        let pin = &graph.lock.pins[id];
+        if node["flake"] != false
+            || node["locked"]["rev"] != pin.rev
+            || node["locked"]["narHash"] != pin.nar_hash
+        {
+            return Err(format!("{id}: Git source and Nix lock disagree"));
+        }
+    }
     // Resolve contracts and compile against exactly the sources being released.
     // Overridden native providers are checked too, but only their interfaces
     // are needed. Their sources live outside the exported tree.
@@ -324,6 +352,9 @@ fn snapshot_package(root: &Path, update: Option<&[String]>) -> Result<Stage> {
         node.root = dest;
         node.flake.as_mut().unwrap().path = Some(".".into());
     }
+    for scope in graph.lock.scopes.values() {
+        scope.verify_snapshot(&graph)?;
+    }
     Ok(Stage {
         scratch,
         tree,
@@ -344,7 +375,7 @@ impl Stage {
         } = self;
         let buffers = Buffers::new();
         let mut reusable = true;
-        let (_, apis) = graph
+        let (_, mut apis) = graph
             .checked_contexts(&buffers, true, |id, context| {
                 let root = &graph.nodes[id].root;
                 let mut project = Project::in_snapshot(&buffers, root);
@@ -379,6 +410,7 @@ impl Stage {
                 tree,
                 lock: graph.lock,
                 publish,
+                outputs: apis.remove("").unwrap().outputs,
             },
             reusable,
         ))
@@ -406,6 +438,13 @@ impl Stage {
         }
         Ok(h.finalize().to_hex().to_string())
     }
+}
+
+// Keep the checked type and any dynamic output names tied to the same
+// snapshot. The temporary flake is discarded after inspection.
+pub(super) fn inspect_outputs(root: &Path) -> Result<Value> {
+    let (prepared, _) = snapshot_package(&absolute(root), None)?.compile()?;
+    super::inspect::outputs(&prepared.outputs, &prepared.tree)
 }
 
 pub fn update(root: &Path, refresh: &[String]) -> Result<()> {

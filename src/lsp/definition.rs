@@ -53,8 +53,8 @@ impl Documents {
         let target = if import.path[0] == "input" {
             let input = &import.path[1];
             let parts = &import.path[2..];
-            if input == "std" && parts == ["options"] {
-                let path = crate::stdlib::source_file("options.yax")?;
+            if input == "std" && (parts == ["options"] || parts == ["inputs"]) {
+                let path = crate::stdlib::source_file(&format!("{}.yax", parts[0]))?;
                 let std =
                     parser::parse_toolchain(&modules::source(&self.text, &path).ok()?).ok()?;
                 return Some((path, std.type_names.get(name)?.clone()));

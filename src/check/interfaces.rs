@@ -36,10 +36,15 @@ pub(super) fn method_annotation(method: &Method) -> Annotation {
     if !method.generics.is_empty() {
         sig = annotation(span, TypeForm::Poly(method.generics.clone(), Box::new(sig)));
     }
-    arrow(annotation(&method.receiver, TypeForm::Receiver), sig)
+    let receiver = match &method.receiver {
+        Some(span) => annotation(span, TypeForm::Receiver),
+        None => annotation(span, TypeForm::Unit),
+    };
+    arrow(receiver, sig)
 }
 
-pub(super) fn interface_annotation(interface: &Interface, id: ContractInfo) -> Annotation {
+pub(super) fn interface_annotation(interface: &Interface, mut id: ContractInfo) -> Annotation {
+    id.associated.clone_from(&interface.associated);
     let span = &interface.key.span;
     let mut fields: BTreeMap<_, _> = interface
         .fields
@@ -72,7 +77,7 @@ pub(super) fn interface_annotation(interface: &Interface, id: ContractInfo) -> A
         .collect();
     parts.push(annotation(span, TypeForm::Record(fields)));
     let body = annotation(span, TypeForm::Merge(parts));
-    let body = annotation(span, TypeForm::Contract(id, Box::new(body)));
+    let body = annotation(span, TypeForm::Contract(Box::new(id), Box::new(body)));
     if interface.generics.is_empty() {
         body
     } else {
@@ -244,6 +249,14 @@ impl Checker<'_> {
         method: &Method,
         required: Option<&Type>,
     ) -> Result<Signature> {
+        if let Some(Type::Function(receiver, _)) = required
+            && method.receiver.is_none() != (**receiver == Type::Unit)
+        {
+            return Err(Error::at(
+                method.key.span.clone(),
+                format!("receiver mismatch for {}", method.key.name),
+            ));
+        }
         let expected = required.and_then(|sig| match sig {
             Type::Function(_, bound) => Some(bound.as_ref()),
             _ => None,
@@ -340,8 +353,10 @@ impl Checker<'_> {
         env: &Types,
     ) -> Result<Value> {
         let mut local = env.clone();
-        local.insert("self".into(), receiver.clone());
-        (self.report_type)(&method.receiver, receiver);
+        if let Some(span) = &method.receiver {
+            local.insert("self".into(), receiver.clone());
+            (self.report_type)(span, receiver);
+        }
         for (p, ty) in method.params.iter().zip(&sig.params) {
             local.insert(p.key.name.clone(), ty.clone());
             (self.report_type)(&p.key.span, ty);
@@ -376,6 +391,11 @@ impl Checker<'_> {
         for (p, ty) in method.params.iter().zip(&sig.params).rev() {
             let checked = guard("raw", ty, &self.label(&p.key.span, &p.key.name));
             code = format!("(raw: let yax_{} = {checked}; in {code})", p.key.name);
+        }
+        if method.receiver.is_none() {
+            let ty = function(Type::Unit, inferred.bound());
+            (self.report_type)(&method.key.span, &ty);
+            return Ok(Value::new(ty, format!("(_: {code})")));
         }
         let checked = guard("rawSelf", receiver, &format!("{label}.self"));
         let ty = function(receiver.clone(), inferred.bound());
@@ -457,6 +477,7 @@ impl Checker<'_> {
                 &mut BTreeSet::new(),
                 &outer,
             )?;
+            self.type_scope.insert("Self".into(), Type::Receiver);
             (self.report_type)(&iface.key.span, &receiver);
             let shape = generics::shape(&receiver);
             let Type::Record(shape) = shape.as_ref() else {
@@ -470,11 +491,18 @@ impl Checker<'_> {
             }
             for method in &iface.methods {
                 let sig = self.method_signature(method, None)?;
-                (self.report_type)(&method.receiver, &receiver);
+                if let Some(span) = &method.receiver {
+                    (self.report_type)(span, &receiver);
+                }
                 for (p, ty) in method.params.iter().zip(&sig.params) {
                     (self.report_type)(&p.key.span, ty);
                 }
-                (self.report_type)(&method.key.span, &function(receiver.clone(), sig.bound()));
+                let ty = if method.receiver.is_some() {
+                    function(receiver.clone(), sig.bound())
+                } else {
+                    sig.bound()
+                };
+                (self.report_type)(&method.key.span, &ty);
                 if method.body.is_some() {
                     let value = self.implementation(method, &receiver, &sig, &Types::new())?;
                     self.compiled_defaults.insert(
@@ -836,6 +864,12 @@ impl Checker<'_> {
                 match signature {
                     Type::Dyn => Type::Dyn,
                     Type::Function(receiver, result) => {
+                        if **receiver == Type::Unit {
+                            return Err(Error::at(
+                                key.span.clone(),
+                                "call an associated method on its implementing type",
+                            ));
+                        }
                         if unbound {
                             if **receiver == Type::Receiver {
                                 receiver_guard = Some(guard(

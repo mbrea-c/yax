@@ -207,7 +207,14 @@ fn resolve_scoped(
             ty
         }
         TypeForm::Contract(id, inner) => {
-            Type::Contract(id.clone(), Box::new(recurse(inner, cache, visiting)?))
+            let mut local = scope.clone();
+            local.insert("Self".into(), Type::Receiver);
+            Type::Contract(
+                id.clone(),
+                Box::new(resolve_scoped(
+                    inner, aliases, cache, visiting, &local, enclosing,
+                )?),
+            )
         }
         TypeForm::View(inner) => {
             let contract = recurse(inner, cache, visiting)?;
@@ -254,12 +261,20 @@ fn resolve_scoped(
             }
             let mut method_scope = scope.clone();
             method_scope.insert(name.clone(), Type::Receiver);
+            method_scope.insert("Self".into(), Type::Receiver);
             let mut methods = Types::new();
             let mut inherited = Vec::new();
             for block in blocks {
                 let mut required = Types::new();
                 if let Some(key) = &block.contract {
-                    let contract = recurse(&block.contract_annotation().unwrap(), cache, visiting)?;
+                    let contract = resolve_scoped(
+                        &block.contract_annotation().unwrap(),
+                        aliases,
+                        cache,
+                        visiting,
+                        &method_scope,
+                        enclosing,
+                    )?;
                     if contract.contract_id().is_none() {
                         return Err(Error::at(key.span.clone(), "impl requires an interface"));
                     }
@@ -597,8 +612,12 @@ fn compare_inner(
                 // A foreign method must accept its own containing record as self.
                 // Its self-relative method slots were already compared above.
                 return expected_methods.keys().all(|k| match methods.get(k) {
+                    Some(Type::Function(receiver, _)) if **receiver == Type::Unit => {
+                        matches!(&expected_methods[k], Type::Function(r, _) if **r == Type::Unit)
+                    }
                     Some(Type::Function(receiver, _)) => {
-                        compare_inner(receiver, actual, false, strict, seen)
+                        !matches!(&expected_methods[k], Type::Function(r, _) if **r == Type::Unit)
+                            && compare_inner(receiver, actual, false, strict, seen)
                     }
                     _ => true,
                 });
@@ -1429,6 +1448,7 @@ fn contract_info(
     defaults: &Defaults,
 ) -> ContractInfo {
     ContractInfo {
+        associated: Vec::new(),
         id: c.enum_id(path, name),
         name: name.into(),
         owner: c.instance.clone(),
@@ -2021,6 +2041,14 @@ impl<'a> Checker<'a> {
             Variant(name, variant, fields) => self.variant(name, variant, fields, env)?,
             Qualified(target, contract, key, receiver) => {
                 self.qualified(Some(target), contract, key, receiver, env)?
+            }
+            Method(base, key, MethodAccess::Unbound)
+                if let Var(name) = &base.form
+                    && !env.contains_key(name)
+                    && let Some(Type::Named(n)) = self.aliases.get(name).cloned()
+                    && (n.data.enum_data().is_none() || n.has_method(&key.name)) =>
+            {
+                self.associated_method(&n, key)?
             }
             Method(base, key, MethodAccess::Unbound)
                 if let Var(name) = &base.form

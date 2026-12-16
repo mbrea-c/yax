@@ -1,0 +1,39 @@
+# Providers are nominal types. One resolution covers every request in a scope.
+pub interface ResolveContext<S, L> {
+  requests: Attrs<S>,
+  lockFiles: Attrs<Attrs<str>>,
+  metadata: Attrs<any>,
+  previous: Attrs<L>,
+  updates: List<str>,
+}
+
+pub interface Resolution<L> {
+  entries: Attrs<L>,
+  bindings: Attrs<str>,
+}
+
+pub interface BuildHook {
+  tools: List<Package>,
+  environment: Attrs<str>,
+  requiredSystemFeatures: List<str>,
+}
+
+pub interface BuildContext {
+  pkgsBySystem: Attrs<any>,
+  source: path | str,
+  deps: Attrs<any>,
+  lockFiles: Attrs<str>,
+  hooks: List<dyn BuildHook>,
+}
+
+pub interface InputKind {
+  type Locked,
+  type Output,
+  defaults(): Attrs<any> = {},
+  scope(self): str = "default",
+  lockFiles(self): Attrs<str> = {},
+  metadata(self): Attrs<str> = {},
+  resolve(ctx: dyn ResolveContext<Self, Locked>): dyn Resolution<Locked>,
+  materialize(lock: Locked, ctx: dyn BuildContext): Output,
+  buildHooks(lock: Locked): List<dyn BuildHook> = [],
+}

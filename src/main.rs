@@ -65,6 +65,32 @@ enum Command {
         #[arg(last = true)]
         nix_args: Vec<String>,
     },
+    /// Inspect a package's resolved inputs, or one input by name or path
+    Info {
+        /// An input path such as tools or tools/src
+        #[arg(value_name = "INPUT")]
+        input: Option<String>,
+        #[arg(
+            long = "package",
+            alias = "flake",
+            default_value = ".",
+            value_name = "DIR"
+        )]
+        directory: PathBuf,
+        /// Print structured package or input metadata
+        #[arg(long)]
+        json: bool,
+    },
+    /// List package outputs and their inferred types
+    Show {
+        #[arg(value_name = "DIR", conflicts_with = "package")]
+        directory: Option<PathBuf>,
+        #[arg(long, value_name = "DIR")]
+        package: Option<PathBuf>,
+        /// Print a tree with type names at the leaves
+        #[arg(long)]
+        json: bool,
+    },
     /// Resolve dependencies and write yax.lock, preserving existing pins
     Lock {
         #[arg(default_value = ".")]
@@ -300,7 +326,12 @@ fn write_artifacts(project: &Project<'_>, verify: bool) -> CliResult<()> {
 
 fn run() -> CliResult<()> {
     let cli = Cli::parse();
+    let inspecting = matches!(
+        &cli.command,
+        Some(Command::Info { .. } | Command::Show { .. })
+    );
     if !cli.quiet
+        && (!inspecting || cli.verbose)
         && !matches!(
             &cli.command,
             None | Some(Command::Fmt { .. } | Command::Lsp { .. })
@@ -355,6 +386,23 @@ fn dispatch(command: Option<Command>) -> CliResult<()> {
             } else {
                 Err(format!("nix build exited with {status}"))
             }
+        }
+        Some(Command::Info {
+            directory,
+            input,
+            json,
+        }) => {
+            println!("{}", package::info(&directory, input.as_deref(), json)?);
+            Ok(())
+        }
+        Some(Command::Show {
+            directory,
+            package,
+            json,
+        }) => {
+            let root = directory.or(package).unwrap_or_else(|| ".".into());
+            println!("{}", package::show(&root, json)?);
+            Ok(())
         }
         Some(Command::Lock { directory }) => package::update(&directory, &[]),
         Some(Command::Export {

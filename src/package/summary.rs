@@ -5,10 +5,11 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::{fs::File, io, path::Path};
 
 #[derive(PartialEq)]
-enum Input<'a> {
+pub(super) enum Input<'a> {
     Git(&'a Pin),
     Local(&'a Local),
     Flake(&'a Value),
+    Typed(String),
     Follows(String),
 }
 
@@ -44,6 +45,7 @@ impl Input<'_> {
                         .into()
                 }
             }
+            Self::Typed(digest) => short(digest),
             Self::Follows(target) => format!("follows {target}"),
         }
     }
@@ -62,7 +64,7 @@ impl Lock {
         })
     }
 
-    fn input_pins(&self) -> BTreeMap<String, Input<'_>> {
+    pub(super) fn input_pins(&self) -> BTreeMap<String, Input<'_>> {
         let mut pins = BTreeMap::new();
         let mut names = BTreeMap::new();
         for (owner, edges) in &self.bindings {
@@ -80,6 +82,14 @@ impl Lock {
                 .iter()
                 .map(|(k, v)| (k.clone(), Input::Local(v))),
         );
+
+        for scope in self.scopes.values() {
+            pins.extend(
+                scope
+                    .pins()
+                    .map(|(k, hash)| (k.clone(), Input::Typed(hash))),
+            );
+        }
 
         // Nix node IDs can be renumbered by an unrelated update. Compare by the
         // input paths the author uses, including paths inside external flakes.

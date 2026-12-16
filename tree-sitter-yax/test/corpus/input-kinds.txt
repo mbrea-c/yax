@@ -1,0 +1,69 @@
+========================
+Associated types and methods
+========================
+
+interface Make {
+  type Output;
+  make(item: Self): Output,
+}
+struct Item { label: str }
+impl Make for Item {
+  type Output = str;
+  make(item) = item.label,
+}
+Item::make(Item { label: "ready" })
+
+---
+
+(source_file
+  (interface_declaration
+    (identifier)
+    (associated_type
+      (type_name
+        (identifier)))
+    (interface_method
+      (identifier)
+      (method_parameters
+        (parameter
+          (identifier)
+          (type_name
+            (identifier))))
+      (type_name
+        (identifier))))
+  (struct_declaration
+    (identifier)
+    (type_field
+      (identifier)
+      (type_name
+        (identifier))))
+  (impl_block
+    (type_name
+      (identifier))
+    (type_name
+      (identifier))
+    (associated_type_definition
+      (type_name
+        (identifier))
+      (type_name
+        (identifier)))
+    (method_definition
+      (identifier)
+      (method_parameters
+        (parameter
+          (identifier)))
+      (selection
+        (identifier)
+        (identifier))))
+  (call
+    (method_access
+      (identifier)
+      (identifier))
+    (arguments
+      (constructor
+        (identifier)
+        (attribute_set
+          (attribute
+            (attribute_path
+              (identifier))
+            (string
+              (string_content))))))))

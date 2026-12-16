@@ -124,11 +124,13 @@ impl<'a> Index<'a> {
             .as_ref()
             .map(|e| e.span.end)
             .or_else(|| m.result.as_ref().map(|a| a.span.end))
-            .unwrap_or(m.receiver.end);
+            .unwrap_or(m.key.span.end);
         let scope = m.key.span.start..end;
         self.type_params(&m.generics, &scope);
         if let Some(body) = &m.body {
-            self.bind("self", &m.receiver, &body.span, record, VARIABLE, false);
+            if let Some(span) = &m.receiver {
+                self.bind("self", span, &body.span, record, VARIABLE, false);
+            }
             for p in &m.params {
                 self.param(&p.key, &body.span);
             }

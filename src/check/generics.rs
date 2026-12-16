@@ -167,6 +167,7 @@ fn replace(ty: &Type, vars: &Types, template: Option<&Type>) -> Type {
             None => ty.clone(),
         },
         Type::Param(p) => vars.get(p).cloned().unwrap_or_else(|| ty.clone()),
+        Type::Receiver => vars.get("Self").cloned().unwrap_or(Type::Receiver),
         Type::Poly(ps, body) => {
             let mut outer = vars.clone();
             for p in ps {

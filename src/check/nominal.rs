@@ -43,9 +43,22 @@ pub(crate) fn external_impls(
                 ));
             }
         };
+        let method_scope = Types::from([
+            (block.target.name.clone(), Type::Receiver),
+            ("Self".into(), Type::Receiver),
+        ]);
         let interface = block
             .contract_annotation()
-            .map(|a| resolve(&a, &Aliases::new(), &mut aliases, &mut BTreeSet::new()))
+            .map(|a| {
+                resolve_scoped(
+                    &a,
+                    &Aliases::new(),
+                    &mut aliases,
+                    &mut BTreeSet::new(),
+                    &method_scope,
+                    None,
+                )
+            })
             .transpose()?;
         let contract = interface.as_ref().and_then(Type::contract_info).cloned();
         if interface.is_some() && contract.is_none() {
@@ -78,7 +91,7 @@ pub(crate) fn external_impls(
                     &Aliases::new(),
                     &mut aliases,
                     &mut BTreeSet::new(),
-                    &Types::from([(block.target.name.clone(), Type::Receiver)]),
+                    &method_scope,
                     None,
                 )?,
             };
@@ -146,6 +159,13 @@ impl EnumType {
 }
 
 impl NamedType {
+    pub(crate) fn bind_self(&self, ty: &Type) -> Type {
+        generics::substitute(
+            ty,
+            &Types::from([("Self".into(), Type::Named(Box::new(self.clone())))]),
+        )
+    }
+
     pub(super) fn has_method(&self, name: &str) -> bool {
         let encoded = slot(None, name);
         self.methods
@@ -331,14 +351,46 @@ impl Checker<'_> {
                     format!("duplicate interface implementation for {}", n.name),
                 ));
             }
+            let outer = self.type_scope.clone();
+            // Keep the declaration self-relative for default method dispatch.
+            // Substitute the concrete type when checking the body.
+            self.type_scope.insert("Self".into(), Type::Receiver);
+            self.type_scope.insert(n.name.clone(), Type::Receiver);
+            let interface = block
+                .contract_annotation()
+                .map(|a| self.annotation(&a))
+                .transpose()?;
+            self.type_scope = outer.clone();
+            self.type_scope.insert("Self".into(), receiver.clone());
             let mut required = Types::new();
             if block.contract.is_some() && qualifier.is_none() {
                 return Err(Error::at(key.span.clone(), "impl requires an interface"));
             }
-            if let Some(c) = &block.contract {
-                let contract = self.annotation(&block.contract_annotation().unwrap())?;
-                (self.report_type)(&c.span, &contract);
-                let data = shape(&contract);
+            if let (Some(c), Some(contract)) = (&block.contract, &interface) {
+                let info = contract.contract_info().unwrap();
+                if info.associated.iter().ne(block.associated.keys()) {
+                    return Err(Error::at(
+                        c.span.clone(),
+                        format!(
+                            "{} expects associated types [{}], found [{}]",
+                            c.name,
+                            info.associated.join(", "),
+                            block
+                                .associated
+                                .keys()
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                    ));
+                }
+                if let Type::Applied(_, args) = contract {
+                    for (name, ty) in info.associated.iter().zip(&args[block.arguments.len()..]) {
+                        self.type_scope.insert(name.clone(), n.bind_self(ty));
+                    }
+                }
+                (self.report_type)(&c.span, contract);
+                let data = shape(contract);
                 let Type::Record(fields) = data.as_ref() else {
                     return Err(Error::at(c.span.clone(), "expected an interface"));
                 };
@@ -377,7 +429,7 @@ impl Checker<'_> {
                     Type::Record(fs) => verify(&n.name, fs)?,
                     _ => unreachable!(),
                 }
-                required = requirements(&contract);
+                required = requirements(contract);
             }
             let entries = targets.entry(n.name.clone()).or_default();
             for m in &block.methods {
@@ -388,6 +440,7 @@ impl Checker<'_> {
                         format!("{} is not declared by the interface", m.key.name),
                     ));
                 }
+                let expected = expected.map(|ty| n.bind_self(&ty));
                 let sig = self.method_signature(m, expected.as_ref())?;
                 let v = self.implementation(m, &receiver, &sig, &Types::new())?;
                 let roots = std::mem::take(&mut self.referenced_defaults);
@@ -400,7 +453,7 @@ impl Checker<'_> {
                 entries.push(format!("{} = {code};", quote(&slot)));
             }
             for (name, want) in required {
-                let contract = self.annotation(&block.contract_annotation().unwrap())?;
+                let contract = interface.as_ref().unwrap();
                 let info = contract.contract_info().unwrap();
                 if info.defaults.contains(&name) && !n.methods.contains_key(&slot(None, &name)) {
                     let source = if let Some(origin) = block
@@ -418,7 +471,14 @@ impl Checker<'_> {
                         let path = self.provider_path(&info.owner, &info.source, &key.span)?;
                         format!("{path}.{}.{}", quote(&info.name), quote(&name))
                     };
-                    let view = Type::View(info.name.clone(), Box::new(contract));
+                    if matches!(&want, Type::Function(r, _) if **r == Type::Unit) {
+                        entries.push(format!(
+                            "{} = {source};",
+                            quote(&slot(qualifier.as_deref(), &name))
+                        ));
+                        continue;
+                    }
+                    let view = Type::View(info.name.clone(), Box::new(contract.clone()));
                     let boxed = self.adapt(
                         Value::new(receiver.clone(), "r".into()),
                         Some(&view),
@@ -444,6 +504,7 @@ impl Checker<'_> {
                     ));
                 }
             }
+            self.type_scope = outer;
         }
         Ok((!targets.is_empty()).then(|| {
             format!(
@@ -467,7 +528,7 @@ impl Checker<'_> {
         span: &Span,
     ) -> Result<String> {
         if owner == crate::stdlib::OWNER {
-            return Ok(format!("({})", crate::stdlib::option_methods()?));
+            return Ok(format!("({})", crate::stdlib::methods(provider)?));
         }
         let source = if self.context.root.is_none() && owner.is_empty() {
             provider.to_path_buf()
@@ -539,6 +600,32 @@ impl Checker<'_> {
             _ => ty.clone(),
         }
     }
+    pub(super) fn associated_method(
+        &mut self,
+        n: &NamedType,
+        key: &AttributeKey,
+    ) -> Result<(Type, String)> {
+        let (slot, sig) = n
+            .choose(None, &key.name)
+            .map_err(|m| Error::at(key.span.clone(), m))?;
+        let Type::Function(receiver, bound) = sig else {
+            return Err(Error::at(
+                key.span.clone(),
+                "invalid associated method signature",
+            ));
+        };
+        if **receiver != Type::Unit {
+            return Err(Error::at(
+                key.span.clone(),
+                format!("{} needs a self receiver", key.name),
+            ));
+        }
+        let ty = n.bind_self(bound);
+        let code = self.method_code(n, slot, &key.span)?;
+        (self.report_type)(&key.span, &ty);
+        Ok((ty, format!("({code} null)")))
+    }
+
     pub(super) fn named_method(
         &mut self,
         n: &NamedType,
@@ -550,9 +637,15 @@ impl Checker<'_> {
         let (slot, signature) = n
             .choose(contract, &key.name)
             .map_err(|m| Error::at(key.span.clone(), m))?;
-        let Type::Function(_, bound) = signature else {
+        let Type::Function(receiver, bound) = signature else {
             return Err(Error::at(key.span.clone(), "invalid method signature"));
         };
+        if **receiver == Type::Unit {
+            return Err(Error::at(
+                key.span.clone(),
+                format!("use {}::{} for an associated method", n.name, key.name),
+            ));
+        }
         let code = self.method_code(n, slot, &key.span)?;
         let bound = Self::concrete_result(bound, &value.ty);
         let (ty, code) = if access == MethodAccess::Bound {

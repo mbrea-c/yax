@@ -11,6 +11,8 @@ pub const OWNER: &str = "@yax-toolchain";
 pub const POLICY: &str = "@yax-toolchain:options.yax::OptionPolicy";
 pub const VALUE: &str = "@yax-toolchain:options.yax::Value";
 pub const OPT: &str = "@yax-toolchain:options.yax::Opt";
+pub const INPUT_KIND: &str = "@yax-toolchain:inputs.yax::InputKind";
+const INPUTS: &str = include_str!("stdlib/inputs.yax");
 const OPTIONS: &str = include_str!("stdlib/options.yax");
 pub const PRELUDE: &str = include_str!("stdlib/prelude.yax");
 const COLLECTIONS: &str = include_str!("stdlib/collections.yax");
@@ -70,8 +72,25 @@ fn options() -> Result<&'static Library> {
         .as_ref()
         .map_err(Clone::clone)
 }
+fn inputs() -> Result<&'static Library> {
+    static CACHE: OnceLock<Result<Library>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| load(INPUTS, "inputs.yax"))
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+pub fn methods(path: &Path) -> Result<&'static str> {
+    if path.ends_with("inputs.yax") {
+        Ok(inputs()?.methods.as_deref().unwrap_or("{}"))
+    } else {
+        option_methods()
+    }
+}
+
 pub fn public_type(namespace: &[String], name: &str) -> Result<Option<Type>> {
     match namespace {
+        [n] if n == "inputs" => Ok(inputs()?.types.get(name).cloned()),
         [n] if n == "options" => Ok(options()?.types.get(name).cloned()),
         [n] if n == "prelude" => Ok(prelude().get(name).cloned()),
         _ => Ok(None),
@@ -131,6 +150,7 @@ pub fn owns_directory(path: &Path) -> bool {
 pub fn source_file(name: &str) -> Option<std::path::PathBuf> {
     let source = match name {
         "collections.yax" => COLLECTIONS,
+        "inputs.yax" => INPUTS,
         "options.yax" => OPTIONS,
         "prelude.yax" => PRELUDE,
         _ => return None,

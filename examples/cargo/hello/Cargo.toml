@@ -1,0 +1,11 @@
+[package]
+name = "hello"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+greeting = { path = "greeting" }
+
+[workspace]
+members = ["greeting"]
+resolver = "2"

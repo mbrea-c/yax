@@ -1,0 +1,93 @@
+{
+  "version": 2,
+  "pins": {},
+  "bindings": {
+    "": {
+      "cargo": "cargo",
+      "hello": "hello",
+      "nixpkgs": "nixpkgs"
+    },
+    "cargo": {}
+  },
+  "locals": {
+    "cargo": {
+      "path": "./../../providers/cargo",
+      "nar_hash": "sha256-w/nswOkZqgSapVvNPL6z1d6j5phEkIY35JkgjKA9I7o="
+    }
+  },
+  "nix": {
+    "nodes": {
+      "nixpkgs": {
+        "locked": {
+          "lastModified": 1795761588,
+          "narHash": "sha256-lyvlcjA/bJySrgwKiEoIYFNkDJM6aOck6/9gGRm9He4=",
+          "owner": "NixOS",
+          "repo": "nixpkgs",
+          "rev": "78cc855faf4382e44b781c23bf9f456b924ef0e2",
+          "type": "github"
+        },
+        "original": {
+          "owner": "NixOS",
+          "repo": "nixpkgs",
+          "rev": "78cc855faf4382e44b781c23bf9f456b924ef0e2",
+          "type": "github"
+        }
+      },
+      "root": {
+        "inputs": {
+          "nixpkgs": "nixpkgs"
+        }
+      }
+    },
+    "root": "root",
+    "version": 7
+  },
+  "scopes": {
+    "cargo:pkg::Cargo/68656c6c6f2f436172676f2e746f6d6c/2e": {
+      "provider": "cargo:pkg::Cargo",
+      "fingerprint": "20ad6b2159564ceb006e270af3b51538931c12197579203545f52e517ab23198",
+      "scope": "hello/Cargo.toml",
+      "source": ".",
+      "requests": {
+        "hello": {
+          "manifest": "hello/Cargo.toml",
+          "package": ""
+        }
+      },
+      "lockFiles": {
+        "hello": {
+          "cargo": {
+            "path": "hello/Cargo.lock",
+            "blake3": "6533dbe3ff0b3dbbd92cd90d561dbee4630889db829d43b62fca7c03292d95e5"
+          },
+          "manifest": {
+            "path": "hello/Cargo.toml",
+            "blake3": "136de3808df91f7e459f72553263a6b640c51632861e257c9e01ef3a41ea0c71"
+          }
+        }
+      },
+      "metadata": {
+        "cargo": {
+          "path": "hello/Cargo.toml",
+          "blake3": "aa1d413b4a98f907b6302e3e9f30a76d5b247674dfc5c942a87e769b7818203a"
+        }
+      },
+      "selection": {
+        "entries": {
+          "hello": {
+            "bins": {
+              "hello": [],
+              "wave": []
+            },
+            "manifest": "hello/Cargo.toml",
+            "package": "hello",
+            "version": "0.1.0"
+          }
+        },
+        "bindings": {
+          "hello": "hello"
+        }
+      }
+    }
+  }
+}

@@ -301,6 +301,12 @@ methods or `impl Backend for SshBackend { ... }` to check an interface
 implementation. Enums accept both forms. Inside an enum method, `self` can
 be matched or queried for a field common to every variant.
 
+An interface can declare an associated type with `type Output;`. Each
+implementation supplies it with a definition such as `type Output = str;`.
+`Self` names the implementing type. A method whose first parameter is
+`self` is an instance method. Omit `self` for an associated method and call
+it on the type, as in `GitHubArchive::resolve(ctx)`. See [typed inputs](#typed-inputs).
+
 When two interfaces implement the same method name, qualify the call with
 `Backend::endpoint(server)` or `<SshBackend as Backend>::endpoint(server)`.
 A parameter of type `dyn Backend` sees the interface members. A function
@@ -675,6 +681,120 @@ and directories, and nested packages. Explicit declarations such as
 the file moves. Namespace imports follow the published name. Two declarations
 claiming the same public name produce an error with both source locations.
 
+### Typed inputs
+
+A provider exports a struct implementing `InputKind`. Import that type
+from a native package and construct it directly in `inputs`. The consumer
+receives the associated `Output` value.
+
+```yax
+import type { GitHubArchive } from input::archives;
+
+{
+  inputs.archives: Yax { path: "./archives" },
+  inputs.docshow: GitHubArchive {
+    repo: "mbrea-c/docshow.nvim",
+    rev: "f17e67757bc7592d74eacba78f0bf08bafe3fbdd",
+  },
+  outputs: { docshow, ... } => { url: docshow },
+}
+```
+
+See [the archive provider](examples/input-kinds/archives/package.yax)
+and [the standard interfaces](src/stdlib/inputs.yax). The resolver batches
+requests by nominal type and `scope(self)` (default `"default"`). Its
+associated method `resolve(ctx)` maps every request path to one entry
+of type `Locked`. Several paths can share an entry. Yax records those
+selections inline under `scopes` in version 2 of `yax.lock`. Export calls
+`materialize(lock, ctx)` with the selected data and any `buildHooks(lock)`.
+Keep request and lock data JSON-compatible and free of credentials.
+
+Inside a custom constructor, `lockFiles.cargo: "Cargo.lock"` declares a
+native file relative to the requesting package. Yax records its path and
+digest and passes the text to the resolver under `ctx.lockFiles` by request
+path and name. Materialisation receives `ctx.lockFiles.cargo`. A dependency
+such as `inputs.tool.follows: "tool"` supplies `ctx.deps.tool`. Both
+`lockFiles` and `inputs` are reserved for this metadata.
+
+Run `yax lock` and `yax export -o release` from `examples/input-kinds`
+to try this offline. The example constructs a URL from a supplied revision.
+
+### Git sources and Cargo binaries
+
+Use `Git { url: "https://…" }` for a plain source tree. It exposes
+`outPath`, `rev`, `shortRev` and `narHash`. Yax pins the same revision for
+provider file reads and the exported Nix non-flake input. Use
+`Yax { git: "https://…" }` when you want to load a repository’s Yax package.
+
+The [Cargo provider](providers/cargo/package.yax) exposes one Cargo package
+per input. This example assumes `providers/cargo` sits beside `package.yax`.
+
+```yax
+import type { Cargo } from input::cargo;
+
+{
+  inputs.cargo: Yax { path: "./providers/cargo" },
+  inputs.nixpkgs: Flake { url: "github:NixOS/nixpkgs/nixos-unstable" },
+  inputs.tools: Cargo {},
+  outputs: inputs => {
+    packages: ["x86_64-linux", "aarch64-linux"]
+      :map(system => {
+        name: system,
+        value: {
+          default: inputs.tools.${system}.bin.server,
+          client: inputs.tools.${system}.bin.client,
+        },
+      })
+      :toAttrs(),
+  },
+}
+```
+
+`inputs.tools` has type `Attrs<CargoOutputs>`. Each system exposes
+`bin: Attrs<Package>`. Selecting `server` leaves `client` and the other systems
+unevaluated. Only `bin` is implemented. A library-only package has an empty `bin`.
+
+| Optional field | Meaning when supplied | Default |
+| --- | --- | --- |
+| `inputs.src.follows` | Select a pinned `Git` or `CratesIo` source. | Directory containing the requesting `package.yax`. |
+| `manifest` | Path from the source root to the Cargo workspace root manifest. | `"Cargo.toml"` |
+| `package` | A member's `[package].name`. | Root package, or the only member of a virtual workspace. |
+
+For two members of a virtual workspace, select by package name. The
+manifest is relative to the source root. Yax reads `rust/Cargo.lock` beside it.
+
+```yax
+inputs.api: Cargo { manifest: "rust/Cargo.toml", package: "api" },
+inputs.admin: Cargo { manifest: "rust/Cargo.toml", package: "admin" },
+```
+
+Choose a published release by exact version and use
+`inputs.search.${system}.bin.rg`. Nix pins the archive URL and tree hash.
+For Git sources, follow the `Git` input the same way.
+
+```yax
+inputs.release: CratesIo { name: "ripgrep", version: "14.1.1" },
+inputs.search: Cargo { inputs.src.follows: "release" },
+```
+
+Yax uses `cargo metadata --offline --locked --no-deps` to discover packages
+and binaries. Have `cargo` on PATH and an existing `Cargo.lock` at the
+workspace root. Yax records digests of those files and the discovered
+targets. Run `yax lock` after adding targets or changing Cargo.lock. The
+builder uses the selected system’s Nixpkgs `rustPlatform.buildRustPackage`
+with `-p <package> --bin <target>` and the target’s required features.
+
+Try the [example](examples/cargo/package.yax) from this checkout.
+
+```sh
+yax build --package examples/cargo
+./result/bin/hello
+```
+
+With the build inputs cached, run `python3 benchmarks/cargo.py` to verify
+lock replay and dependency vendoring after source changes. Pass a local
+Yax executable as the first argument to test a development build.
+
 ### Resolution and locking
 
 Use `path: "./policy"` for a working copy. A Git dependency accepts an optional
@@ -737,11 +857,43 @@ run `yax compile` in the package root. Commit the generated release files, and
 use `yax compile --check` in CI to detect drift in either Nix or interface
 metadata.
 
+### Inspecting a package
+
+From the directory containing `package.yax`, run `yax info` to see the package
+name, version and input tree. Use slash-separated paths to inspect a dependency
+or trace a `follows` edge to its target. `yax show` lists the outputs this
+package exports and their inferred types.
+
+```sh
+yax info --package examples/cargo
+yax info hello --package examples/cargo
+yax info hello --package examples/cargo --json
+yax info home-manager/nixpkgs --package examples/families
+yax show examples/cargo --json
+```
+
+For the Cargo example, `info hello` lists the package version and both
+targets, `bin.hello` and `bin.wave`. In `show`, the names are `default` and
+`wave` because those are the names the example exposes under each system.
+
+`info --json` nests inputs under `inputs` and represents aliases as
+`{ "follows": "path" }`. Selecting an alias returns the target's metadata
+and the followed path. For typed inputs, `request` contains the effective
+constructor fields, `entry` identifies the selected entry and `locked` holds
+its provider-defined data. `show --json` returns nested attributes with type
+names at the leaves. Yax asks Nix for the keys of dynamic `Attrs<T>` outputs
+without building the packages.
+
+Neither command rewrites `yax.lock`. Inspection can fetch pinned sources and
+run the usual provider checks. Run `yax lock` first if a pin is missing or stale.
+
 ### Commands
 
 | Command | Behavior |
 | --- | --- |
 | `yax check [file-or-directory]` | Check a package or a standalone value file and print its inferred type. |
+| `yax info [input] [--package dir] [--json]` | Inspect the dependency tree or a single resolved input. |
+| `yax show [dir] [--json]` | List exported names and inferred types. |
 | `yax lock [directory]` | Resolve the authoring lock, preserving matching pins. |
 | `yax update [input …] [--flake dir]` | Refresh and check selected inputs. |
 | `yax build [output] [--package dir] [-- nix-options…]` | Build an output from the prepared package. |

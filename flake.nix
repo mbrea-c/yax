@@ -17,7 +17,7 @@
             inherit (manifest) version;
             src = lib.fileset.toSource {
               root = ./.;
-              fileset = lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./tests ./examples ];
+              fileset = lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./tests ./examples ./providers ];
             };
             cargoLock.lockFile = ./Cargo.lock;
             postInstall = ''

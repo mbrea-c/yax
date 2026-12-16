@@ -1,0 +1,22 @@
+import type { Cargo } from input::cargo;
+
+{
+  inputs.cargo: Yax { path: "../../providers/cargo" },
+  inputs.nixpkgs: Flake {
+    url: "github:NixOS/nixpkgs/78cc855faf4382e44b781c23bf9f456b924ef0e2",
+  },
+  inputs.hello: Cargo {
+    manifest: "hello/Cargo.toml",
+  },
+  outputs: inputs => {
+    packages: ["x86_64-linux", "aarch64-linux", "aarch64-darwin"]
+      :map(system => {
+        name: system,
+        value: {
+          default: inputs.hello.${system}.bin.hello,
+          wave: inputs.hello.${system}.bin.wave,
+        },
+      })
+      :toAttrs(),
+  },
+}

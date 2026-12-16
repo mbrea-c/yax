@@ -33,7 +33,7 @@ pub enum Type {
     Constraints(BTreeMap<String, Type>, Box<Type>),
     Intersection(Vec<Type>, Box<Type>),
     Bound(String, Box<Type>),
-    Contract(ContractInfo, Box<Type>),
+    Contract(Box<ContractInfo>, Box<Type>),
     Object(String, Box<Type>),
     View(String, Box<Type>),
     Named(Box<NamedType>),
@@ -75,6 +75,8 @@ pub struct ContractInfo {
     pub owner: String,
     pub source: std::path::PathBuf,
     pub defaults: std::collections::BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub associated: Vec<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NamedType {
@@ -282,7 +284,7 @@ pub enum TypeForm {
     Struct(BTreeMap<String, Annotation>),
     Nominal(Box<NominalDecl>),
     View(Box<Annotation>),
-    Contract(ContractInfo, Box<Annotation>),
+    Contract(Box<ContractInfo>, Box<Annotation>),
     Value(Box<Annotation>),
     Unit,
     Function(Box<Annotation>, Box<Annotation>),
@@ -329,7 +331,7 @@ pub enum LambdaParam {
 pub struct Method {
     pub generics: Vec<TypeParameter>,
     pub key: AttributeKey,
-    pub receiver: Span,
+    pub receiver: Option<Span>,
     pub params: Vec<Parameter>,
     pub result: Option<Annotation>,
     pub body: Option<Expr>,
@@ -337,6 +339,7 @@ pub struct Method {
 
 #[derive(Clone, Debug)]
 pub struct Interface {
+    pub associated: Vec<String>,
     pub key: AttributeKey,
     pub generics: Vec<TypeParameter>,
     pub parents: Vec<(AttributeKey, Vec<Annotation>)>,
@@ -367,6 +370,7 @@ pub struct PublicPath {
 
 #[derive(Clone, Debug)]
 pub struct ImplBlock {
+    pub associated: BTreeMap<String, Annotation>,
     pub target: AttributeKey,
     pub contract: Option<AttributeKey>,
     pub arguments: Vec<Annotation>,
@@ -377,7 +381,11 @@ impl ImplBlock {
     pub fn contract_annotation(&self) -> Option<Annotation> {
         self.contract.as_ref().map(|key| Annotation {
             span: key.span.clone(),
-            form: if self.arguments.is_empty() {
+            form: if !self.associated.is_empty() {
+                let mut args = self.arguments.clone();
+                args.extend(self.associated.values().cloned());
+                TypeForm::Apply(key.clone(), args)
+            } else if self.arguments.is_empty() {
                 TypeForm::Name(key.name.clone())
             } else {
                 TypeForm::Apply(key.clone(), self.arguments.clone())

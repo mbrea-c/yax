@@ -31,6 +31,15 @@ fn git_url(url: &str, parent: &Path) -> Result<url::Url, String> {
     url::Url::from_file_path(absolute(&parent.join(url)))
         .map_err(|_| format!("invalid Git origin {url}"))
 }
+// Use the exact same URL for prefetching and the non-flake input in the export.
+pub(super) fn pinned_url(parent: &Path, origin: &str, rev: &str) -> Result<String> {
+    let mut url = git_url(origin, parent)?;
+    url.query_pairs_mut()
+        .append_pair("rev", rev)
+        .append_pair("allRefs", "1");
+    Ok(format!("git+{url}"))
+}
+
 fn refs(url: &str, pattern: &str) -> Result<Vec<(String, String)>, String> {
     let s = cmd(Command::new("git").args(["ls-remote", "--", url, pattern]))?;
     Ok(s.lines()
@@ -129,45 +138,8 @@ impl Versions {
         };
         let key = (url.to_string(), rev.clone());
         if !self.sources.contains_key(&key) {
-            let mut pinned = url.clone();
-            pinned
-                .query_pairs_mut()
-                .append_pair("rev", &rev)
-                .append_pair("allRefs", "1");
-            let value: Value = serde_json::from_str(&cmd(nix().args([
-                "flake",
-                "prefetch",
-                "--no-use-registries",
-                "--json",
-                &format!("git+{pinned}"),
-            ]))?)
-            .map_err(|e| e.to_string())?;
-            let path = value["storePath"].as_str().ok_or("missing storePath")?;
-            let hash = value["hash"]
-                .as_str()
-                .or_else(|| value["locked"]["narHash"].as_str())
-                .ok_or("missing source hash")?;
-            let mut physical = PathBuf::from(path);
-            // A local store can have a diverted root while reporting logical store paths.
-            if !physical.is_dir() {
-                let info: Value =
-                    serde_json::from_str(&cmd(nix().args(["store", "info", "--json"]))?)
-                        .map_err(|e| e.to_string())?;
-                let store = url::Url::parse(info["url"].as_str().unwrap_or(""))
-                    .map_err(|e| e.to_string())?;
-                if store.scheme() == "local"
-                    && let Some((_, root)) = store.query_pairs().find(|(k, _)| k == "root")
-                {
-                    physical = Path::new(root.as_ref())
-                        .join(physical.strip_prefix("/").map_err(|e| e.to_string())?);
-                }
-            }
-            if !physical.is_dir() {
-                return Err(format!(
-                    "fetched source {path} is unavailable in the local filesystem"
-                ));
-            }
-            self.sources.insert(key.clone(), (physical, hash.into()));
+            let pinned = pinned_url(parent, origin, &rev)?;
+            self.sources.insert(key.clone(), prefetch(&pinned)?);
         }
         let (path, hash) = &self.sources[&key];
         if old.is_some_and(|p| p.rev == rev && &p.nar_hash != hash) {

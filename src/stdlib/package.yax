@@ -2,6 +2,8 @@ pub namespace prelude;
 
 pub namespace options;
 
+pub namespace inputs;
+
 namespace collections;
 
 { package.name: "std", outputs: _ => {} }

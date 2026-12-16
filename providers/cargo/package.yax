@@ -1,0 +1,71 @@
+import type { InputKind } from input::std::inputs;
+
+pub struct Cargo {
+  manifest: str,
+  package: str,
+}
+
+pub struct LockedCargo {
+  manifest: str,
+  package: str,
+  version: str,
+  bins: Attrs<List<str>>,
+}
+
+pub struct CargoOutputs {
+  bin: Attrs<Package>,
+}
+
+impl InputKind for Cargo {
+  type Locked = LockedCargo;
+  type Output = Attrs<CargoOutputs>;
+
+  defaults() = { manifest: "Cargo.toml", package: "" },
+  scope(self) = self.manifest,
+  lockFiles(self) =
+    if self.manifest:baseNameOf() == "Cargo.toml" then {
+      manifest: self.manifest,
+      cargo: if self.manifest == "Cargo.toml" then "Cargo.lock"
+             else builtins.dirOf(self.manifest) + "/Cargo.lock",
+    } else builtins.throw("Cargo.manifest must name a Cargo.toml"),
+  metadata(self) = { cargo: self.manifest },
+
+  resolve(ctx) = let
+    workspace = ctx.metadata.cargo;
+    lock = builtins.fromTOML(builtins.head(ctx.lockFiles:values()).cargo);
+    names = builtins.concatStringsSep(", ", builtins.attrNames(workspace.packages));
+    bindings = ctx.requests:mapAttrs((id, request) =>
+      if request.package != "" then request.package
+      else if workspace.default != "" then workspace.default as str
+      else builtins.throw("${id}: choose a workspace package with 'package' (${names})"));
+    entries = ctx.requests:mapAttrs((id, request) => let
+      name = builtins.getAttr(id, bindings) as str;
+      member = if builtins.hasAttr(name, workspace.packages) then builtins.getAttr(name, workspace.packages)
+               else builtins.throw("unknown Cargo package '${name}' (available: ${names})");
+      matches = p =>
+        if builtins.hasAttr("source", p) then false
+        else if p.name == name then p.version == member.version
+        else false;
+    in {
+      name,
+      value: LockedCargo {
+        manifest: request.manifest,
+        package: name,
+        version: if builtins.any(matches, lock.package) then member.version as str
+                 else builtins.throw("Cargo.lock is stale for ${name} ${member.version}"),
+        bins: member.bins as Attrs<List<str>>,
+      },
+    });
+  in {
+    entries: builtins.listToAttrs(entries:values()) as Attrs<LockedCargo>,
+    bindings,
+  },
+
+  materialize(lock, ctx) = let
+    build = import ./build.nix;
+  in ctx.pkgsBySystem:mapAttrs((system, pkgs) => CargoOutputs {
+    bin: lock.bins:mapAttrs((bin, features) => build({ pkgs, lock, ctx, bin, features }) as Package),
+  }),
+}
+
+{ package.name: "cargo", outputs: inputs => {} }

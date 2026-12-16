@@ -1,6 +1,9 @@
+mod cargo;
 mod contracts;
 mod export;
 mod git;
+mod inspect;
+mod kinds;
 mod summary;
 use crate::{
     check,
@@ -21,6 +24,7 @@ use std::{
 };
 
 pub use export::{publish, reference, update};
+pub use inspect::{info, show};
 pub type Result<T, E = String> = std::result::Result<T, E>;
 fn cmd(cmd: &mut Command) -> Result<String> {
     let out = cmd
@@ -34,6 +38,41 @@ fn cmd(cmd: &mut Command) -> Result<String> {
         ));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim_end().into())
+}
+fn prefetch(url: &str) -> Result<(PathBuf, String)> {
+    let value: Value = serde_json::from_str(&cmd(nix().args([
+        "flake",
+        "prefetch",
+        "--no-use-registries",
+        "--json",
+        url,
+    ]))?)
+    .map_err(|e| e.to_string())?;
+    let path = value["storePath"].as_str().ok_or("missing storePath")?;
+    let hash = value["hash"]
+        .as_str()
+        .or_else(|| value["locked"]["narHash"].as_str())
+        .ok_or("missing source hash")?;
+    let mut physical = PathBuf::from(path);
+    // A local store can have a diverted root while reporting logical store paths.
+    if !physical.is_dir() {
+        let info: Value = serde_json::from_str(&cmd(nix().args(["store", "info", "--json"]))?)
+            .map_err(|e| e.to_string())?;
+        let store =
+            url::Url::parse(info["url"].as_str().unwrap_or("")).map_err(|e| e.to_string())?;
+        if store.scheme() == "local"
+            && let Some((_, root)) = store.query_pairs().find(|(k, _)| k == "root")
+        {
+            physical = Path::new(root.as_ref())
+                .join(physical.strip_prefix("/").map_err(|e| e.to_string())?);
+        }
+    }
+    if !physical.is_dir() {
+        return Err(format!(
+            "fetched source {path} is unavailable in the local filesystem"
+        ));
+    }
+    Ok((physical, hash.into()))
 }
 fn nix() -> Command {
     let mut n = Command::new("nix");
@@ -59,8 +98,17 @@ pub struct Lock {
     locals: BTreeMap<String, Local>,
     #[serde(default)]
     nix: Value,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    scopes: BTreeMap<String, kinds::ScopeLock>,
 }
 impl Lock {
+    fn nix_input(&self, id: &str) -> Option<&Value> {
+        let nodes = &self.nix["nodes"];
+        let root = self.nix["root"].as_str().unwrap_or("root");
+        let name = nodes[root]["inputs"][export::fname(id)].as_str()?;
+        nodes.get(name)
+    }
+
     fn read(root: &Path) -> Result<Self> {
         let path = root.join("yax.lock");
         let data = match fs::read(&path) {
@@ -70,7 +118,7 @@ impl Lock {
         };
         let l: Self =
             serde_json::from_slice(&data).map_err(|e| format!("{}: {e}", path.display()))?;
-        if l.version != 1 {
+        if !matches!(l.version, 1 | 2) || (l.version == 1 && !l.scopes.is_empty()) {
             return Err(format!("unsupported yax.lock version {}", l.version));
         }
         Ok(l)
@@ -89,6 +137,9 @@ pub struct Graph {
     aliases: BTreeMap<String, String>,
     order: Vec<String>,
     pub lock: Lock,
+    requests: BTreeMap<String, (String, manifest::TypedInput)>,
+    custom: BTreeMap<String, kinds::Binding>,
+    releases: BTreeMap<String, cargo::ReleasePin>,
 }
 fn edge(parent: &str, name: &str) -> String {
     if parent.is_empty() {
@@ -125,6 +176,7 @@ fn read_manifest(root: &Path, buf: &Buffers) -> Result<Manifest> {
 struct Resolver<'a> {
     buffers: &'a Buffers,
     old: &'a Lock,
+    replay: bool,
     update: &'a [String],
     versions: &'a mut Versions,
     specs: BTreeMap<String, (PathBuf, Dependency)>,
@@ -183,7 +235,9 @@ impl Resolver<'_> {
             if let Some(over) = overrides.inputs.get(name) {
                 if over.follows.is_some()
                     && dep.follows.is_none()
-                    && dep.kind.as_deref() != Some("flake")
+                    && !matches!(dep.kind.as_deref(), Some("flake" | "git"))
+                    && dep.release.is_none()
+                    && dep.typed.is_none()
                 {
                     let original = format!("/required/{}/{}", encoded_name(key), name);
                     self.specs
@@ -191,6 +245,8 @@ impl Resolver<'_> {
                     originals.insert(name.clone(), original);
                 }
                 if over.follows.is_some()
+                    || over.typed.is_some()
+                    || over.release.is_some()
                     || over.git.is_some()
                     || over.path.is_some()
                     || over.url.is_some()
@@ -235,6 +291,24 @@ impl Resolver<'_> {
         self.graph.order.push(key.into());
         Ok(key.into())
     }
+    fn source(&mut self, key: &str, root: PathBuf, kind: &str, url: String) {
+        self.graph.nodes.insert(
+            key.into(),
+            Node {
+                root,
+                package: None,
+                flake: Some(Dependency {
+                    kind: Some(kind.into()),
+                    url: Some(url),
+                    is_flake: Some(false),
+                    ..Default::default()
+                }),
+                edges: BTreeMap::new(),
+                originals: BTreeMap::new(),
+            },
+        );
+    }
+
     fn resolve(&mut self, key: &str) -> Result<String> {
         if let Some(id) = self.resolved.get(key) {
             return Ok(id.clone());
@@ -248,6 +322,9 @@ impl Resolver<'_> {
             }
             // Nix owns the rest of the path once we enter an external
             // flake. Its lock operation validates the descendant inputs.
+            if self.graph.raw_source(&parent) {
+                return Err(format!("{key}: a source tree has no child inputs"));
+            }
             if self.graph.external_target(&parent).is_some() {
                 let target = edge(&parent, name);
                 self.resolved.insert(key.into(), target.clone());
@@ -257,11 +334,94 @@ impl Resolver<'_> {
         if !self.active.insert(key.into()) {
             return Err(format!("cyclic input or follows at {key}"));
         }
-        let (parent, spec) = self
+        let (parent, mut spec) = self
             .specs
             .get(key)
             .cloned()
             .ok_or_else(|| format!("unknown followed input {key}"))?;
+        if let Some(release) = spec.release.take() {
+            let url = release.url().map_err(|e| format!("{key}: {e}"))?;
+            let pin = self.old.nix_input(key).filter(|node| {
+                node["flake"] == false
+                    && node["locked"]["type"] == "tarball"
+                    && node["locked"]["url"] == url
+            });
+            if self.replay && pin.is_none() {
+                return Err(format!(
+                    "{key}: missing or stale crates.io release. Run yax lock"
+                ));
+            }
+            let (source, hash) =
+                cargo::fetch_release(&url, pin).map_err(|e| format!("{key}: {e}"))?;
+            self.graph.releases.insert(
+                key.into(),
+                cargo::ReleasePin {
+                    release,
+                    url: url.clone(),
+                    hash,
+                },
+            );
+            self.source(key, source, "crates-io", format!("tarball+{url}"));
+            self.active.remove(key);
+            self.resolved.insert(key.into(), key.into());
+            return Ok(key.into());
+        }
+        if let Some(request) = spec.typed.clone() {
+            if spec.follows.is_some()
+                || spec.git.is_some()
+                || spec.url.is_some()
+                || spec.path.is_some()
+                || spec.kind.is_some()
+            {
+                return Err(format!("{key}: a typed input cannot also specify a source"));
+            }
+            let owner = key.rsplit_once('/').map_or("", |(id, _)| id);
+            let mut edges = BTreeMap::new();
+            for (name, dep) in &spec.inputs {
+                let Some(target) = &dep.follows else {
+                    return Err(format!("{key}: dependency {name} requires follows"));
+                };
+                if name.is_empty()
+                    || name.contains('/')
+                    || !dep.inputs.is_empty()
+                    || dep.git.is_some()
+                    || dep.path.is_some()
+                    || dep.url.is_some()
+                {
+                    return Err(format!("{key}: invalid dependency {name}"));
+                }
+                let resolved = self.resolve(target)?;
+                if self
+                    .graph
+                    .external_target(&resolved)
+                    .is_some_and(|(_, sub)| !sub.is_empty())
+                {
+                    return Err(format!(
+                        "{key}: dependency {name} must follow a package input"
+                    ));
+                }
+                edges.insert(name.clone(), resolved);
+            }
+            if !edges.is_empty() {
+                self.graph.lock.bindings.insert(key.into(), edges.clone());
+            }
+            self.graph
+                .requests
+                .insert(key.into(), (owner.into(), request));
+            self.graph.nodes.insert(
+                key.into(),
+                Node {
+                    root: parent,
+                    package: None,
+                    flake: None,
+                    edges,
+                    originals: BTreeMap::new(),
+                },
+            );
+            self.active.remove(key);
+            self.resolved.insert(key.into(), key.into());
+            return Ok(key.into());
+        }
         let locators = [
             spec.follows.is_some(),
             spec.path.is_some(),
@@ -272,6 +432,22 @@ impl Resolver<'_> {
             return Err(format!(
                 "{key}: specify exactly one of path, git, url or follows"
             ));
+        }
+        let raw_git = spec.kind.as_deref() == Some("git");
+        if raw_git {
+            if spec.url.as_deref().is_none_or(str::is_empty) {
+                return Err(format!("{key}: Git requires url"));
+            }
+            if spec.dir.is_some()
+                || !spec.inputs.is_empty()
+                || spec.trusted.is_some()
+                || spec.is_flake.is_some()
+            {
+                return Err(format!(
+                    "{key}: Git provides a source tree. Use Yax or Flake for package options"
+                ));
+            }
+            spec.git = spec.url.take();
         }
         if spec.git.is_none()
             && (spec.rev.is_some() || spec.version.is_some() || spec.branch.is_some())
@@ -298,7 +474,7 @@ impl Resolver<'_> {
             );
             key.into()
         } else {
-            if spec.kind.as_deref().is_some_and(|k| k != "yax") {
+            if !raw_git && spec.kind.as_deref().is_some_and(|k| k != "yax") {
                 return Err(format!("{key}: unknown input kind"));
             }
             let mut source = if let Some(path) = &spec.path {
@@ -337,7 +513,16 @@ impl Resolver<'_> {
                 }
                 source = selected;
             }
-            self.package(key, source, &spec)?
+            if raw_git {
+                // The source must be available before providers resolve. Nix
+                // consumes the same pinned revision without evaluating the repo.
+                let pin = &self.graph.lock.pins[key];
+                let url = git::pinned_url(&parent, &pin.origin, &pin.rev)?;
+                self.source(key, source, "git", url);
+                key.into()
+            } else {
+                self.package(key, source, &spec)?
+            }
         };
         self.active.remove(key);
         self.resolved.insert(key.into(), id.clone());
@@ -345,6 +530,16 @@ impl Resolver<'_> {
     }
 }
 impl Graph {
+    fn raw_source(&self, id: &str) -> bool {
+        self.releases.contains_key(id) || self.git_source(id)
+    }
+    fn git_source(&self, id: &str) -> bool {
+        self.nodes
+            .get(id)
+            .and_then(|node| node.flake.as_ref())
+            .is_some_and(|dep| dep.kind.as_deref() == Some("git"))
+    }
+
     // Only the external flake itself has a Yax graph node. Keep its
     // descendant path intact for Nix, even if the owner is renamed on export.
     fn external_target<'a>(&self, id: &'a str) -> Option<(&'a str, &'a str)> {
@@ -357,14 +552,25 @@ impl Graph {
         }
     }
     pub fn load(root: &Path, buffers: &Buffers, refresh: Option<&[String]>) -> Result<Self> {
-        let update = refresh.unwrap_or_default();
         let root = absolute(root);
         let old = Lock::read(&root)?;
+        Self::from_lock(root, buffers, refresh, &old)
+    }
+    fn from_lock(
+        root: PathBuf,
+        buffers: &Buffers,
+        refresh: Option<&[String]>,
+        old: &Lock,
+    ) -> Result<Self> {
+        let update = refresh.unwrap_or_default();
         let mut versions = Versions::default();
         let mut states = BTreeSet::new();
         loop {
             versions.requests.clear();
             let graph = Graph {
+                requests: Default::default(),
+                custom: Default::default(),
+                releases: Default::default(),
                 aliases: Default::default(),
                 nodes: BTreeMap::new(),
                 order: vec![],
@@ -376,7 +582,8 @@ impl Graph {
             };
             let mut r = Resolver {
                 buffers,
-                old: &old,
+                old,
+                replay: refresh.is_none(),
                 update,
                 versions: &mut versions,
                 specs: BTreeMap::new(),
@@ -394,7 +601,7 @@ impl Graph {
             let mut graph = r.graph;
             graph.aliases = r.resolved;
             if !versions.unify(&graph.lock.pins)? {
-                if old.version == 1 && refresh.is_none() {
+                if old.version != 0 && refresh.is_none() {
                     let local_paths = |lock: &Lock| {
                         lock.locals
                             .iter()
@@ -403,13 +610,14 @@ impl Graph {
                     };
                     if graph.lock.pins != old.pins
                         || graph.lock.bindings != old.bindings
-                        || local_paths(&graph.lock) != local_paths(&old)
+                        || local_paths(&graph.lock) != local_paths(old)
                     {
                         return Err(
                             "package inputs changed. Run yax lock to record the new graph".into(),
                         );
                     }
                 }
+                kinds::prepare(&mut graph, buffers, old, refresh)?;
                 return Ok(graph);
             }
             if !states.insert(versions.choices.clone()) {
@@ -432,7 +640,7 @@ impl Graph {
         &self,
         buffers: &Buffers,
         include_root: bool,
-        mut check: impl FnMut(&str, &Context) -> Result<Api>,
+        mut check: impl FnMut(&str, &mut Context) -> Result<Api>,
     ) -> Result<(BTreeMap<String, Context>, BTreeMap<String, Api>)> {
         let mut contexts: BTreeMap<String, Context> = BTreeMap::new();
         let mut apis: BTreeMap<String, Api> = BTreeMap::new();
@@ -468,9 +676,7 @@ impl Graph {
                 nix_inputs: node
                     .edges
                     .iter()
-                    .filter(|(_, target)| {
-                        !self.nodes.get(*target).is_some_and(|n| n.package.is_some())
-                    })
+                    .filter(|(_, target)| self.external_target(target).is_some())
                     .map(|(name, _)| (name.clone(), export::fname(&edge(id, name))))
                     .collect(),
                 root: Some(node.root.clone()),
@@ -543,9 +749,24 @@ impl Graph {
                     let mut api = Api {
                         version: 1,
                         modules: BTreeMap::new(),
-                        outputs: Type::Dyn,
+                        outputs: self
+                            .custom
+                            .get(child)
+                            .map_or(Type::Dyn, |b| b.output.clone()),
                         requires: Default::default(),
                     };
+                    if self.raw_source(child) {
+                        let mut fields = vec!["outPath", "narHash"];
+                        if self.git_source(child) {
+                            fields.extend(["rev", "shortRev"]);
+                        }
+                        api.outputs = Type::Record(
+                            fields
+                                .into_iter()
+                                .map(|name| (name.to_owned(), Type::String))
+                                .collect(),
+                        );
+                    }
                     if let Some(decl) = self
                         .nodes
                         .get(child)
@@ -602,7 +823,7 @@ impl Graph {
                     id.as_str()
                 });
                 crate::status::line("Checking", name);
-                let mut api = check(id, &context).map_err(|e| {
+                let mut api = check(id, &mut context).map_err(|e| {
                     if id.is_empty() {
                         e
                     } else {

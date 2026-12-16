@@ -34,6 +34,10 @@ pub struct Export {
 #[derive(Clone, Debug, Default, serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Dependency {
+    #[serde(rename = "__yaxInput", skip_serializing_if = "Option::is_none")]
+    pub typed: Option<TypedInput>,
+    #[serde(rename = "__yaxRelease", skip_serializing_if = "Option::is_none")]
+    pub release: Option<Release>,
     pub kind: Option<String>,
     pub path: Option<String>,
     pub git: Option<String>,
@@ -52,9 +56,116 @@ pub struct Dependency {
     pub is_flake: Option<bool>,
 }
 
+#[derive(Clone, Debug, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Release {
+    pub name: String,
+    pub version: String,
+}
+
+#[derive(Clone, Debug, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TypedInput {
+    pub constructor: String,
+    pub spec: serde_json::Value,
+    #[serde(
+        default,
+        rename = "lockFiles",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub lock_files: BTreeMap<String, String>,
+    #[serde(skip)]
+    pub metadata: BTreeMap<String, String>,
+}
+
+// Project data before provider packages are available. Leave constructors
+// outside input positions (including ordinary manifest helpers) alone.
+fn project_inputs(expr: &mut Expr, depth: usize) -> Result<()> {
+    match &mut expr.form {
+        Form::Let(_, body) => project_inputs(body, depth)?,
+        Form::If(_, yes, no) => {
+            project_inputs(yes, depth)?;
+            project_inputs(no, depth)?;
+        }
+        Form::Record(record) if depth < 2 => {
+            for (keys, value) in &mut record.fields {
+                if depth == 1 || keys[0].name == "inputs" {
+                    project_inputs(value, depth + keys.len())?;
+                }
+            }
+        }
+        Form::Record(record) if depth == 2 && record.constructor.is_some() => {
+            let key = record.constructor.take().unwrap();
+            if !record.methods.is_empty() || !record.arguments.is_empty() {
+                return Err(Error::at(
+                    key.span,
+                    "input constructors require plain data fields",
+                ));
+            }
+            let field = |name: &str| AttributeKey {
+                name: name.into(),
+                span: key.span.clone(),
+            };
+            let literal = |s: &str| Expr {
+                form: Form::String(s.into()),
+                span: key.span.clone(),
+            };
+            match key.name.as_str() {
+                "CratesIo" => {
+                    let fields = std::mem::take(record);
+                    record.fields.push((
+                        vec![field("__yaxRelease")],
+                        Expr {
+                            span: expr.span.clone(),
+                            form: Form::Record(fields),
+                        },
+                    ));
+                }
+                "Flake" | "Git" | "Yax" => {
+                    let kind = match key.name.as_str() {
+                        "Git" => "git",
+                        "Flake" => "flake",
+                        _ => "yax",
+                    };
+                    record.fields.push((vec![field("kind")], literal(kind)));
+                }
+                _ => {
+                    // These two fields describe graph edges and files owned by
+                    // the requesting package. They are not struct fields.
+                    let mut data = std::mem::take(record);
+                    for (mut path, value) in std::mem::take(&mut data.fields) {
+                        match path[0].name.as_str() {
+                            "inputs" => record.fields.push((path, value)),
+                            "lockFiles" => {
+                                path.insert(0, field("__yaxInput"));
+                                record.fields.push((path, value));
+                            }
+                            _ => data.fields.push((path, value)),
+                        }
+                    }
+                    let spec = Expr {
+                        span: expr.span.clone(),
+                        form: Form::Record(data),
+                    };
+                    record.fields.extend([
+                        (
+                            vec![field("__yaxInput"), field("constructor")],
+                            literal(&key.name),
+                        ),
+                        (vec![field("__yaxInput"), field("spec")], spec),
+                    ]);
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 pub fn read(path: &Path, buffers: &Buffers) -> Result<Manifest> {
     let source = modules::source(buffers, path)?;
-    let file = parser::parse(&source)?;
+    let mut file = parser::parse(&source)?;
+    project_inputs(&mut file.body, 0)?;
     let mut stack = BTreeSet::from([path.to_owned()]);
     let value = emit_file(&file, path, buffers, &mut stack, true);
     // Discard Nix string context on serialization and retain local paths as paths
@@ -161,7 +272,7 @@ fn emit_file(
         qualified,
     };
     let body = emit(&file.body, path, buffers, stack, &declarations, manifest);
-    let mut bindings = String::from("yax_null = null; ");
+    let mut bindings = String::from("yax_null = null; yax_builtins = builtins; ");
     for name in file.config_modules.keys() {
         bindings.push_str(&format!(
             "yax_{name} = throw \"modules are unavailable during manifest discovery\"; "

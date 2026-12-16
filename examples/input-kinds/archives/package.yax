@@ -1,0 +1,17 @@
+import type { InputKind } from input::std::inputs;
+
+pub struct GitHubArchive { repo: str, rev: str }
+
+impl InputKind for GitHubArchive {
+  type Locked = GitHubArchive;
+  type Output = str;
+
+  resolve(ctx) = {
+    entries: ctx.requests,
+    bindings: ctx.requests:mapAttrs((name, request) => name),
+  },
+
+  materialize(lock, ctx) = "https://github.com/${lock.repo}/archive/${lock.rev}.tar.gz",
+}
+
+{ outputs: inputs => {} }

@@ -1,0 +1,10 @@
+import type { GitHubArchive } from input::archives;
+
+{
+  inputs.archives: Yax { path: "./archives" },
+  inputs.docshow: GitHubArchive {
+    repo: "mbrea-c/docshow.nvim",
+    rev: "f17e67757bc7592d74eacba78f0bf08bafe3fbdd",
+  },
+  outputs: { docshow, ... } => { url: docshow },
+}

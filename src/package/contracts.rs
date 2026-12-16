@@ -208,6 +208,7 @@ fn field(ty: &Type, path: &[String]) -> Option<Type> {
     for key in path {
         value = match check::shape(&value).as_ref() {
             Type::Dyn => return Some(Type::Dyn),
+            Type::Attrs(item) => *item.clone(),
             Type::Record(r) => r.get(key)?.clone(),
             _ => return None,
         }

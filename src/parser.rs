@@ -523,12 +523,28 @@ pub(crate) fn file_tokens(
                 };
                 p.open_fields(false)?;
                 let mut methods = Vec::new();
+                let mut associated = BTreeMap::new();
                 while !p.take("}") {
+                    if p.associated_type() {
+                        let ty = p.named_key(NameRole::Type)?;
+                        p.expect("=")?;
+                        let value = p.annotation(TypeContext::Annotation)?;
+                        if contract.is_none() || associated.insert(ty.name.clone(), value).is_some()
+                        {
+                            return Err(Error::at(
+                                ty.span,
+                                "expected a unique associated type in an interface impl",
+                            ));
+                        }
+                        p.field_separator()?;
+                        continue;
+                    }
                     let key = p.key()?;
                     methods.push(p.method(key, false)?);
                     p.field_separator()?;
                 }
                 implementations.push(ImplBlock {
+                    associated,
                     arguments,
                     generics,
                     target,
@@ -748,8 +764,22 @@ impl<'a> Parser<'a, '_> {
             span,
         })
     }
+    fn associated_type(&mut self) -> bool {
+        if self.cur().text == "type"
+            && self
+                .tokens
+                .get(self.i + 1)
+                .is_some_and(|t| t.kind == Kind::Word)
+        {
+            let start = self.bump().span.start;
+            (self.mark)(start, NameRole::Keyword);
+            true
+        } else {
+            false
+        }
+    }
     fn interface(&mut self, key: AttributeKey) -> Result<Interface> {
-        let generics = self.type_parameters()?;
+        let mut generics = self.type_parameters()?;
         let mut parents = Vec::new();
         if self.cur().text == "extends" {
             let token = self.bump();
@@ -766,7 +796,18 @@ impl<'a> Parser<'a, '_> {
         let mut fields = Vec::new();
         let mut methods = Vec::new();
         let mut names = BTreeSet::new();
+        let mut members = BTreeMap::new();
         while !self.take("}") {
+            if self.associated_type() {
+                let ty = self.named_key(NameRole::Type)?;
+                if generics.iter().any(|p| p.name == ty.name)
+                    || members.insert(ty.name.clone(), ty.clone()).is_some()
+                {
+                    return Err(Error::at(ty.span, "duplicate associated type"));
+                }
+                self.field_separator()?;
+                continue;
+            }
             let member = self.key()?;
             let method = matches!(self.cur().text, "(" | "<");
             if member.name == "__methods" || !names.insert((method, member.name.clone())) {
@@ -783,7 +824,15 @@ impl<'a> Parser<'a, '_> {
             }
             self.field_separator()?;
         }
+        // Lower associated types to trailing template parameters in name order.
+        let associated = members.keys().cloned().collect();
+        generics.extend(
+            members
+                .into_values()
+                .map(|key| TypeParameter { key, bound: None }),
+        );
         Ok(Interface {
+            associated,
             key,
             generics,
             parents,
@@ -905,12 +954,18 @@ impl<'a> Parser<'a, '_> {
         (self.mark)(key.span.start, NameRole::Method);
         let generics = self.type_parameters()?;
         self.expect("(")?;
-        let receiver = self.cur().span.clone();
-        self.expect("self")?;
-        (self.mark)(receiver.start, NameRole::Receiver);
+        let receiver = if self.cur().text == "self" {
+            let span = self.bump().span;
+            (self.mark)(span.start, NameRole::Receiver);
+            Some(span)
+        } else {
+            None
+        };
         let mut params = Vec::new();
         let mut names = BTreeSet::from([String::from("self")]);
-        while self.take(",") && self.cur().text != ")" {
+        while ((receiver.is_none() && params.is_empty()) || self.take(","))
+            && self.cur().text != ")"
+        {
             let key = self.named_key(NameRole::Parameter)?;
             if !names.insert(key.name.clone()) {
                 return Err(Error::at(
@@ -1349,7 +1404,14 @@ impl<'a> Parser<'a, '_> {
                         format!("duplicate method {}", name.name),
                     ));
                 }
-                methods.push(self.method(name, false)?);
+                let method = self.method(name, false)?;
+                if method.receiver.is_none() {
+                    return Err(Error::at(
+                        method.key.span,
+                        "record methods require self. Declare associated methods in an impl",
+                    ));
+                }
+                methods.push(method);
                 self.field_separator()?;
                 continue;
             }
