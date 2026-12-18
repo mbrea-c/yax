@@ -719,81 +719,198 @@ such as `inputs.tool.follows: "tool"` supplies `ctx.deps.tool`. Both
 Run `yax lock` and `yax export -o release` from `examples/input-kinds`
 to try this offline. The example constructs a URL from a supplied revision.
 
-### Git sources and Cargo binaries
+Typed inputs can follow other declared inputs. Yax resolves the upstream
+scope first. During resolution, `ctx.deps.<request>.<edge>` contains the
+followed type's locked data. During materialization, `ctx.deps.<edge>`
+contains the corresponding output. Updates invalidate dependent selections.
+Each `resolve` call still binds exactly the declared requests.
+
+A provider can implement `source(self)` to request a Git tree or a registry
+archive. See the [registry adapter](providers/cargo/registry.nix). A
+`metadata(self)` entry maps a reader name to a declared file, or `""` when
+the reader needs no project source. Yax loads `<name>.nix` from the provider,
+builds the derivation and passes its JSON `facts` into `ctx.metadata.<name>`.
+A reader can also supply `generated` files keyed by relative path with a
+provider-defined invalidation `key` and the native `text`. Only declared,
+absent files can be generated. The consumer lock records them once per scope.
+
+### Git sources
 
 Use `Git { url: "https://…" }` for a plain source tree. It exposes
 `outPath`, `rev`, `shortRev` and `narHash`. Yax pins the same revision for
 provider file reads and the exported Nix non-flake input. Use
 `Yax { git: "https://…" }` when you want to load a repository’s Yax package.
 
-The [Cargo provider](providers/cargo/package.yax) exposes one Cargo package
-per input. This example assumes `providers/cargo` sits beside `package.yax`.
+### Rust packages
+
+[Cargo](providers/cargo/package.yax) selects one package per request. Import
+the provider from a local directory or a Yax Git input. A single project
+can use local, Git and registry sources together.
 
 ```yax
-import type { Cargo } from input::cargo;
+import type { Cargo, RustToolchain } from input::cargo;
 
 {
   inputs.cargo: Yax { path: "./providers/cargo" },
   inputs.nixpkgs: Flake { url: "github:NixOS/nixpkgs/nixos-unstable" },
-  inputs.tools: Cargo {},
-  outputs: inputs => {
-    packages: ["x86_64-linux", "aarch64-linux"]
-      :map(system => {
-        name: system,
-        value: {
-          default: inputs.tools.${system}.bin.server,
-          client: inputs.tools.${system}.bin.client,
-        },
-      })
-      :toAttrs(),
+  inputs.rust: RustToolchain {
+    version: "1.92.0",
+    components: ["rustfmt", "clippy"],
+  },
+  inputs.tools: Cargo { inputs.toolchain.follows: "rust" },
+  inputs.search: Cargo { crate: "ripgrep", version: "^14" },
+  inputs.repo: Git { url: "https://github.com/mbrea-c/docshow.nvim" },
+  inputs.preview: Cargo {
+    inputs.src.follows: "repo",
+    manifest: "typst-preview/Cargo.toml",
+  },
+  outputs: inputs => let
+    system = "x86_64-linux";
+    pkgs = inputs.nixpkgs.legacyPackages.${system};
+    app = inputs.tools:withOverrides(p => {
+      buildInputs: [p.openssl],
+      nativeBuildInputs: [p.pkg-config],
+    });
+    linux = app.bySystem.${system};
+  in {
+    packages.x86_64-linux.default: linux.bin.server,
+    packages.x86_64-linux.client: linux.bin.client,
+    packages.x86_64-linux.rg: inputs.search.bySystem.${system}.bin.rg,
+    devShells.x86_64-linux.default: pkgs.mkShell({
+      inputsFrom: [linux.bin.server],
+      packages: [linux.toolchain],
+    }),
   },
 }
 ```
 
-`inputs.tools` has type `Attrs<CargoOutputs>`. Each system exposes
-`bin: Attrs<Package>`. Selecting `server` leaves `client` and the other systems
-unevaluated. Only `bin` is implemented. A library-only package has an empty `bin`.
+This assumes a local package with two binary targets, `server` and `client`.
+`withOverrides` returns a lazy variant and leaves the original intact. Both
+variants use the same source, lock and toolchain. The callback receives the
+package set for the selected system. The provider combines overrides with
+a shallow merge. Use `env`, `postInstall` or `cargoTestFlags` for project
+settings. `inputs.tools.source` exposes the original tree.
 
-| Optional field | Meaning when supplied | Default |
-| --- | --- | --- |
-| `inputs.src.follows` | Select a pinned `Git` or `CratesIo` source. | Directory containing the requesting `package.yax`. |
-| `manifest` | Path from the source root to the Cargo workspace root manifest. | `"Cargo.toml"` |
-| `package` | A member's `[package].name`. | Root package, or the only member of a virtual workspace. |
+| Field | Meaning |
+| --- | --- |
+| `manifest` | Workspace root manifest relative to the source. Defaults to `Cargo.toml` beside `package.yax`. |
+| `package` | Cargo member name. Use one input for each member. Members of a workspace share its native lock. |
+| `git` | Git URL. Optionally supply `branch` or a full `rev`. Use `inputs.src.follows` instead when sharing a `Git` input. |
+| `crate`, `version` | Published package name and semver requirement. Selects the highest matching non-yanked release. Use `=14.1.1` for an exact version. |
+| `registry` | Git index URL or `sparse+https://…/`. Defaults to crates.io. Use public endpoints and keep credentials out of URLs. |
+| `toolchainVersion` | Override project Rust selection, or check the version supplied by `inputs.toolchain.follows`. |
 
-For two members of a virtual workspace, select by package name. The
-manifest is relative to the source root. Yax reads `rust/Cargo.lock` beside it.
+Yax records the selected release, URL, archive checksum and unpacked tree
+hash in `yax.lock`. Use `yax update search` to reselect within the range.
+The registry adapter interprets the index and download URL templates.
+An earlier checkout used a built-in release constructor. Replace that pair
+of source and package inputs with one `Cargo { crate: "…", version: "…" }`.
 
-```yax
-inputs.api: Cargo { manifest: "rust/Cargo.toml", package: "api" },
-inputs.admin: Cargo { manifest: "rust/Cargo.toml", package: "admin" },
-```
+**Native locks.** A workspace's existing `Cargo.lock` stays authoritative.
+If missing, `yax lock` runs Cargo in an isolated copy. It saves the generated
+file under the scope's `generated` field in the consuming `yax.lock`. Yax
+checks the manifests on replay and installs the saved lock into the build
+tree. It leaves the original source untouched. Run `yax lock` after editing
+manifests, adding targets or replacing a native lock. Changing a function
+body alone requires no relock. Git dependencies inside `Cargo.lock` can
+require extra vendoring configuration.
 
-Choose a published release by exact version and use
-`inputs.search.${system}.bin.rg`. Nix pins the archive URL and tree hash.
-For Git sources, follow the `Git` input the same way.
+**Rust selection.** A followed toolchain wins, then `toolchainVersion`,
+then a workspace `rust-toolchain.toml` or `rust-toolchain`, then pinned
+nixpkgs. The provider checks the selected package's `rust-version`. Specific
+versions use a pinned rust-overlay. A toolchain's `targets` installs
+additional standard libraries. The system selects where the compiler runs.
+Cargo's build target is a separate setting. Metadata runs offline with
+the chosen Cargo in a Nix derivation.
 
-```yax
-inputs.release: CratesIo { name: "ripgrep", version: "14.1.1" },
-inputs.search: Cargo { inputs.src.follows: "release" },
-```
-
-Yax uses `cargo metadata --offline --locked --no-deps` to discover packages
-and binaries. Have `cargo` on PATH and an existing `Cargo.lock` at the
-workspace root. Yax records digests of those files and the discovered
-targets. Run `yax lock` after adding targets or changing Cargo.lock. The
-builder uses the selected system’s Nixpkgs `rustPlatform.buildRustPackage`
-with `-p <package> --bin <target>` and the target’s required features.
-
-Try the [example](examples/cargo/package.yax) from this checkout.
+Try the [Cargo example](examples/cargo/package.yax) from this checkout.
 
 ```sh
 yax build --package examples/cargo
 ./result/bin/hello
 ```
 
-With the build inputs cached, run `python3 benchmarks/cargo.py` to verify
-lock replay and dependency vendoring after source changes. Pass a local
-Yax executable as the first argument to test a development build.
+### Caching compiled Rust libraries
+
+Call `:withCrateCache()` on a Cargo output to build a variant with a separate
+Nix derivation per eligible library. Source, lock and toolchain selection stay
+the same. The ordinary variant works on builders without recursive Nix.
+
+```yax
+outputs: inputs => let
+  fast = inputs.tools:withCrateCache();
+in {
+  packages.x86_64-linux.server: fast.bySystem.x86_64-linux.bin.server,
+  packages.x86_64-linux.plain: inputs.tools.bySystem.x86_64-linux.bin.server,
+},
+```
+
+This requires a sandboxed Linux builder with the experimental `recursive-nix`
+feature enabled and advertised. On a dedicated builder, the corresponding
+`nix.conf` settings are
+
+```ini
+extra-experimental-features = recursive-nix
+extra-system-features = recursive-nix
+```
+
+Cargo schedules the build, runs build scripts and links the binary. The
+[wrapper](providers/cargo/compiler.py) caches non-incremental Rust libraries
+when it can provide the compiler, arguments, crate sources, generated files
+and transitive dependency artifacts to the [child](providers/cargo/crate.nix).
+Proc macros, native linking, and libraries with untracked inputs stay in the
+parent. A second compiler wrapper in overrides is rejected. Set
+`env.YAX_CRATE_CACHE_LOG: "1"` in `withOverrides` to log the store paths.
+
+A cold build can take longer. Reuse requires matching inputs and retained
+store paths. Remote substitution of nested outputs has not been verified.
+
+### Python packages
+
+The [Uv provider](providers/uv/package.yax) reads `pyproject.toml` and
+uses the workspace's `uv.lock` if present. Otherwise, `yax lock` runs uv in
+an isolated copy and stores the generated `uv.lock` in the consumer's
+`yax.lock`. Select a workspace member with `package` and choose its Python
+version, extras and groups. uv2nix builds the environment for each system.
+
+```yax
+import type { Uv } from input::uv;
+
+{
+  inputs.uv: Yax { path: "./providers/uv" },
+  inputs.nixpkgs: Flake { url: "github:NixOS/nixpkgs/nixos-unstable" },
+  inputs.app: Uv { python: "3.13" },
+  outputs: inputs => let
+    app = inputs.app.bySystem.x86_64-linux;
+  in {
+    packages.x86_64-linux.default: app.bin.hello,
+    packages.x86_64-linux.env: app.env,
+    packages.x86_64-linux.pythonPackage: app.package,
+  },
+}
+```
+
+Run `yax build --package examples/uv`, then `./result/bin/hello`.
+The [example](examples/uv/package.yax) includes a console script and a
+locked third-party dependency.
+
+### Provider tests
+
+Run `nix develop -c cargo test --test inputs -- --include-ignored` to exercise
+the real provider builds, including a crates.io download. The Nix package
+build runs the offline tests with an isolated store. Run `python3 benchmarks/cargo.py`
+for the vendoring check.
+
+To test nested builds without changing the host daemon, run the following
+on x86_64 Linux with user namespaces available. The test creates a temporary
+sandboxed Nix store and copies the build inputs from the host. Use
+`--compare` to include ordinary and Crane builds. The reported final build
+times exclude input preparation, including Crane’s dependency build.
+
+```sh
+nix develop -c cargo build --locked
+nix develop -c python3 benchmarks/compiled.py --jobs 1 --compare
+```
 
 ### Resolution and locking
 
@@ -859,30 +976,36 @@ metadata.
 
 ### Inspecting a package
 
-From the directory containing `package.yax`, run `yax info` to see the package
+From the directory containing `package.yax`, run `yax info inputs` to see the package
 name, version and input tree. Use slash-separated paths to inspect a dependency
-or trace a `follows` edge to its target. `yax show` lists the outputs this
+or trace a `follows` edge to its target. `yax info outputs` lists the outputs this
 package exports and their inferred types.
 
 ```sh
-yax info --package examples/cargo
-yax info hello --package examples/cargo
-yax info hello --package examples/cargo --json
-yax info home-manager/nixpkgs --package examples/families
-yax show examples/cargo --json
+yax info inputs --package examples/cargo
+yax info inputs hello --package examples/cargo
+yax info inputs hello --package examples/cargo --json
+yax info inputs home-manager/nixpkgs --package examples/families
+yax info outputs examples/cargo --json
 ```
 
-For the Cargo example, `info hello` lists the package version and both
-targets, `bin.hello` and `bin.wave`. In `show`, the names are `default` and
+For the Cargo example, `info inputs hello` lists the package version and both
+targets, `bin.hello` and `bin.wave`. In `info outputs`, the names are `default` and
 `wave` because those are the names the example exposes under each system.
 
-`info --json` nests inputs under `inputs` and represents aliases as
+`info inputs --json` nests inputs under `inputs` and represents aliases as
 `{ "follows": "path" }`. Selecting an alias returns the target's metadata
 and the followed path. For typed inputs, `request` contains the effective
 constructor fields, `entry` identifies the selected entry and `locked` holds
-its provider-defined data. `show --json` returns nested attributes with type
+its provider-defined data. `info outputs --json` returns nested attributes with type
 names at the leaves. Yax asks Nix for the keys of dynamic `Attrs<T>` outputs
 without building the packages.
+
+The input tree aligns each name with its kind, pin and source. Aliases show
+the target's kind and a `follows` path. In a terminal, colors distinguish
+kinds, pins and output types. Use `--color never` to disable highlighting or
+`--color always` to keep it in a color-aware pager. The default respects
+`NO_COLOR` and `TERM=dumb` and disables color in pipes. JSON is always plain.
 
 Neither command rewrites `yax.lock`. Inspection can fetch pinned sources and
 run the usual provider checks. Run `yax lock` first if a pin is missing or stale.
@@ -892,8 +1015,8 @@ run the usual provider checks. Run `yax lock` first if a pin is missing or stale
 | Command | Behavior |
 | --- | --- |
 | `yax check [file-or-directory]` | Check a package or a standalone value file and print its inferred type. |
-| `yax info [input] [--package dir] [--json]` | Inspect the dependency tree or a single resolved input. |
-| `yax show [dir] [--json]` | List exported names and inferred types. |
+| `yax info inputs [input] [--package dir] [--json]` | Inspect the dependency tree or a single resolved input. |
+| `yax info outputs [dir] [--json]` | List exported names and inferred types. |
 | `yax lock [directory]` | Resolve the authoring lock, preserving matching pins. |
 | `yax update [input …] [--flake dir]` | Refresh and check selected inputs. |
 | `yax build [output] [--package dir] [-- nix-options…]` | Build an output from the prepared package. |

@@ -1,0 +1,187 @@
+{
+  "version": 2,
+  "pins": {},
+  "bindings": {
+    "": {
+      "hello": "hello",
+      "nixpkgs": "nixpkgs",
+      "uv": "uv"
+    },
+    "uv": {
+      "build-systems": "uv/build-systems"
+    }
+  },
+  "locals": {
+    "uv": {
+      "path": "./../../providers/uv",
+      "nar_hash": "sha256-CDW8GAH0yMxJMXOXlw1xA+MyOXVAUAZ36VQXU6zC4iQ="
+    }
+  },
+  "nix": {
+    "nodes": {
+      "nixpkgs": {
+        "locked": {
+          "lastModified": 1795761588,
+          "narHash": "sha256-lyvlcjA/bJySrgwKiEoIYFNkDJM6aOck6/9gGRm9He4=",
+          "owner": "NixOS",
+          "repo": "nixpkgs",
+          "rev": "78cc855faf4382e44b781c23bf9f456b924ef0e2",
+          "type": "github"
+        },
+        "original": {
+          "owner": "NixOS",
+          "repo": "nixpkgs",
+          "rev": "78cc855faf4382e44b781c23bf9f456b924ef0e2",
+          "type": "github"
+        }
+      },
+      "nixpkgs_2": {
+        "locked": {
+          "lastModified": 1793341285,
+          "narHash": "sha256-Y1CiZ4SoBUjLQyQM/pY+rS2dXD3CHLPstF0lmOc73D4=",
+          "owner": "nixos",
+          "repo": "nixpkgs",
+          "rev": "1c89083e451e891152365b799595cf7790a43325",
+          "type": "github"
+        },
+        "original": {
+          "owner": "nixos",
+          "ref": "nixos-unstable",
+          "repo": "nixpkgs",
+          "type": "github"
+        }
+      },
+      "pyproject-nix": {
+        "inputs": {
+          "nixpkgs": [
+            "yax-p75762f6275696c642d73797374656d73",
+            "nixpkgs"
+          ]
+        },
+        "locked": {
+          "lastModified": 1793240426,
+          "narHash": "sha256-NPWgb6H4arnWyTKvYIys5U0xqd5QY74Z+lyTJA+7XGY=",
+          "owner": "nix-community",
+          "repo": "pyproject.nix",
+          "rev": "bf7d4b1d6de61db02fd4e748395634f03006e5de",
+          "type": "github"
+        },
+        "original": {
+          "owner": "nix-community",
+          "repo": "pyproject.nix",
+          "type": "github"
+        }
+      },
+      "root": {
+        "inputs": {
+          "nixpkgs": "nixpkgs",
+          "yax-p75762f6275696c642d73797374656d73": "yax-p75762f6275696c642d73797374656d73"
+        }
+      },
+      "uv2nix": {
+        "inputs": {
+          "nixpkgs": [
+            "yax-p75762f6275696c642d73797374656d73",
+            "nixpkgs"
+          ],
+          "pyproject-nix": [
+            "yax-p75762f6275696c642d73797374656d73",
+            "pyproject-nix"
+          ]
+        },
+        "locked": {
+          "lastModified": 1793272761,
+          "narHash": "sha256-3CE1CEwprYlHRlRVkXDkhqec0jjF9Cti7tdk8vVDsCM=",
+          "owner": "pyproject-nix",
+          "repo": "uv2nix",
+          "rev": "c361746c7d630d98b972378290547c8d35542a7a",
+          "type": "github"
+        },
+        "original": {
+          "owner": "pyproject-nix",
+          "repo": "uv2nix",
+          "type": "github"
+        }
+      },
+      "yax-p75762f6275696c642d73797374656d73": {
+        "inputs": {
+          "nixpkgs": "nixpkgs_2",
+          "pyproject-nix": "pyproject-nix",
+          "uv2nix": "uv2nix"
+        },
+        "locked": {
+          "lastModified": 1794012432,
+          "narHash": "sha256-zBKFTg7tEGApNt+CEKI5+WNNomD5MZqYNBr+r6/Bmdg=",
+          "owner": "pyproject-nix",
+          "repo": "build-system-pkgs",
+          "rev": "bdbc5f8dd2ad6136bb2ccecb14f6ec343965b194",
+          "type": "github"
+        },
+        "original": {
+          "owner": "pyproject-nix",
+          "repo": "build-system-pkgs",
+          "rev": "bdbc5f8dd2ad6136bb2ccecb14f6ec343965b194",
+          "type": "github"
+        }
+      }
+    },
+    "root": "root",
+    "version": 7
+  },
+  "scopes": {
+    "uv:pkg::Uv/707970726f6a6563742e746f6d6c/2e": {
+      "provider": "uv:pkg::Uv",
+      "fingerprint": "2fa7116cd3f72d593389ade66a602694d8243c7c701b5ca19df5e3a524f24eed",
+      "scope": "pyproject.toml",
+      "source": ".",
+      "requests": {
+        "hello": {
+          "extras": [],
+          "groups": [],
+          "manifest": "pyproject.toml",
+          "package": "",
+          "python": "3.13"
+        }
+      },
+      "lockFiles": {
+        "hello": {
+          "manifest": {
+            "path": "pyproject.toml",
+            "blake3": "1ffa5d233a8812af564807bb877345590adcb92e3d82a2e49c41ba1e9b52ce62"
+          },
+          "uv": {
+            "path": "uv.lock",
+            "blake3": "b4a80b4186cdfa7f53dcb789152520df89afe39e0e6d3e154dfbd90cfb416970"
+          }
+        }
+      },
+      "metadata": {
+        "uv": {
+          "path": "pyproject.toml",
+          "blake3": "230837c86dd43a9f6aa8a2d4ff7da0361b78fa8a73305e6191aa510c2c759b5c"
+        }
+      },
+      "dependencies": {
+        "hello": "cd302fea7675bedf32ec1a7c763e534c64070739e5dfd89eb0840f06f81e8949"
+      },
+      "selection": {
+        "entries": {
+          "hello": {
+            "extras": [],
+            "groups": [],
+            "manifest": "pyproject.toml",
+            "package": "hello",
+            "python": "3.13",
+            "scripts": [
+              "hello"
+            ],
+            "version": "0.1.0"
+          }
+        },
+        "bindings": {
+          "hello": "hello"
+        }
+      }
+    }
+  }
+}

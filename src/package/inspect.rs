@@ -1,10 +1,9 @@
 //! Inspection uses the same aliases, provider selections and Nix lock paths as
-//! resolution. Only "show" needs to enumerate dynamically generated outputs.
+//! resolution. Only output inspection enumerates dynamically generated names.
 use super::{summary::Input, *};
 use serde_json::json;
-use std::fmt::Write;
 
-pub fn info(root: &Path, input: Option<&str>, as_json: bool) -> Result<String> {
+pub fn inputs(root: &Path) -> Result<Value> {
     let root = absolute(root);
     let saved = Lock::read(&root)?;
     let graph = Graph::from_lock(root.clone(), &Buffers::new(), None, &saved)?;
@@ -58,12 +57,7 @@ pub fn info(root: &Path, input: Option<&str>, as_json: bool) -> Result<String> {
             json!({"kind": "Yax", "source": local.path, "locked": saved.locals.get(id)})
         } else if let Input::Flake(locked) = pin {
             let mut data = json!({"kind": "Flake", "locked": locked});
-            if let Some(pin) = graph.releases.get(id) {
-                data["kind"] = json!("CratesIo");
-                data["source"] = json!(pin.url);
-                data["name"] = json!(pin.release.name);
-                data["version"] = json!(pin.release.version);
-            } else if let Some(dep) = node.and_then(|node| node.flake.as_ref()) {
+            if let Some(dep) = node.and_then(|node| node.flake.as_ref()) {
                 data["source"] = json!(dep.url.as_ref().or(dep.path.as_ref()));
             }
             data
@@ -82,22 +76,10 @@ pub fn info(root: &Path, input: Option<&str>, as_json: bool) -> Result<String> {
             return Err(format!("missing pin for {id}. Run yax lock"));
         }
     }
-    if let Some(path) = input {
-        let (target, selected) = lookup(&report, path)?;
-        let mut data = selected.clone();
-        data["input"] = json!(path);
-        if target != path {
-            data["follows"] = json!(target);
-        }
-        report = data;
-    }
-    if as_json {
-        return serde_json::to_string_pretty(&report).map_err(|e| e.to_string());
-    }
-    Ok(describe(&report))
+    Ok(report)
 }
 
-fn lookup<'a>(root: &'a Value, path: &str) -> Result<(String, &'a Value)> {
+pub fn lookup<'a>(root: &'a Value, path: &str) -> Result<(String, &'a Value)> {
     let mut target = path.to_owned();
     let mut seen = BTreeSet::new();
     'follow: loop {
@@ -123,175 +105,8 @@ fn lookup<'a>(root: &'a Value, path: &str) -> Result<(String, &'a Value)> {
     }
 }
 
-fn brief(node: &Value) -> String {
-    if let Some(to) = node["follows"].as_str() {
-        return format!("follows {to}");
-    }
-    let locked = &node["locked"];
-    let mut text = node["kind"].as_str().unwrap_or("input").to_string();
-    if let Some(name) = node["entry"].as_str().or(node["name"].as_str()) {
-        write!(text, " {name}").unwrap();
-    }
-    if let Some(version) = node["version"].as_str().or(locked["version"].as_str()) {
-        write!(text, " {version}").unwrap();
-    }
-    if let Some(source) = node["source"].as_str() {
-        if let Some(manifest) = locked["manifest"].as_str() {
-            write!(text, "  {source}/{manifest}").unwrap();
-        } else {
-            write!(text, "  {source}").unwrap();
-        }
-    } else if let (Some(owner), Some(repo)) = (locked["owner"].as_str(), locked["repo"].as_str()) {
-        write!(text, "  {owner}/{repo}").unwrap();
-    } else if let Some(url) = locked["url"].as_str().or(locked["path"].as_str()) {
-        write!(text, "  {url}").unwrap();
-    }
-    if let Some(rev) = locked["rev"].as_str()
-        && !node["source"].as_str().is_some_and(|s| s.ends_with(rev))
-    {
-        write!(text, "  {}", rev.chars().take(12).collect::<String>()).unwrap();
-    }
-    if let Some(bins) = locked["bins"].as_object() {
-        for name in bins.keys() {
-            write!(text, "  bin.{name}").unwrap();
-        }
-    }
-    text
-}
-
-fn describe(report: &Value) -> String {
-    let mut out = String::new();
-    for (key, label) in [
-        ("input", "Input"),
-        ("follows", "Follows"),
-        ("kind", "Kind"),
-        ("name", "Name"),
-        ("version", "Version"),
-        ("path", "Path"),
-        ("provider", "Provider"),
-        ("source", "Source"),
-        ("scope", "Scope"),
-        ("entry", "Entry"),
-        ("outputType", "Output type"),
-    ] {
-        if let Some(value) = report[key].as_str() {
-            writeln!(out, "{label:<13}{value}").unwrap();
-        }
-    }
-    if let Some(fields) = report["request"].as_object() {
-        for (key, value) in fields {
-            if value != "" && value != &report["locked"][key] && value != &report["scope"] {
-                writeln!(out, "{:<13}{key} = {value}", "Requested").unwrap();
-            }
-        }
-    }
-    if let Some(value) = report.get("locked") {
-        if let Some(fields) = value.as_object() {
-            for (key, val) in fields {
-                if val.is_null()
-                    || val == &report[key]
-                    || (matches!(key.as_str(), "url" | "path" | "origin")
-                        && val == &report["source"])
-                    || (key == "package" && val == &report["entry"])
-                    || (key == "manifest" && val == &report["scope"])
-                {
-                    continue;
-                }
-                if key == "bins"
-                    && let Some(bins) = val.as_object()
-                {
-                    for (name, features) in bins {
-                        write!(out, "{:<13}bin.{name}", "Target").unwrap();
-                        if features.as_array().is_some_and(|xs| !xs.is_empty()) {
-                            write!(out, "  features {features}").unwrap();
-                        }
-                        out.push('\n');
-                    }
-                    continue;
-                }
-                let label = match key.as_str() {
-                    "rev" => "Revision",
-                    "version" => "Version",
-                    "narHash" | "nar_hash" => "NAR hash",
-                    "lastModified" => "Modified (s)",
-                    "owner" => "Owner",
-                    "repo" => "Repository",
-                    "type" => "Source type",
-                    "dir" => "Directory",
-                    "branch" => "Branch",
-                    "range" => "Range",
-                    "requested_rev" => "Requested",
-                    _ => key,
-                };
-                write!(out, "{label:<12} ").unwrap();
-                if let Some(s) = val.as_str() {
-                    writeln!(out, "{s}").unwrap();
-                } else {
-                    writeln!(out, "{val}").unwrap();
-                }
-            }
-        } else if value.is_null() && report["kind"] == "Yax" {
-            writeln!(out, "{:<13}unlocked local path", "Status").unwrap();
-        } else {
-            writeln!(out, "{:<13}{value}", "Locked").unwrap();
-        }
-    }
-    if let Some(files) = report["lockFiles"].as_object() {
-        for file in files.values() {
-            if let Some(path) = file["path"].as_str()
-                && report["scope"] != path
-            {
-                writeln!(out, "{:<13}{path}", "File").unwrap();
-            }
-        }
-    }
-    if let Some(inputs) = report["inputs"].as_object() {
-        if inputs.is_empty() {
-            out.push_str("Inputs       (none)");
-        } else {
-            out.push_str("Inputs\n");
-            tree(&mut out, inputs, "", true);
-        }
-    }
-    out.trim_end().to_string()
-}
-
-fn tree(out: &mut String, fields: &serde_json::Map<String, Value>, prefix: &str, inputs: bool) {
-    for (i, (name, value)) in fields.iter().enumerate() {
-        let last = i + 1 == fields.len();
-        let branch = if last { "└──" } else { "├──" };
-        write!(out, "{prefix}{branch} {name}").unwrap();
-        let children = if inputs {
-            write!(out, "  {}", brief(value)).unwrap();
-            value["inputs"].as_object()
-        } else {
-            if let Some(ty) = value.as_str() {
-                write!(out, "  {ty}").unwrap();
-            }
-            value.as_object()
-        };
-        out.push('\n');
-        if let Some(children) = children {
-            let next = format!("{prefix}{}", if last { "    " } else { "│   " });
-            tree(out, children, &next, inputs);
-        }
-    }
-}
-
-pub fn show(root: &Path, as_json: bool) -> Result<String> {
-    let outputs = export::inspect_outputs(root)?;
-    if as_json {
-        return serde_json::to_string_pretty(&outputs).map_err(|e| e.to_string());
-    }
-    let fields = outputs
-        .as_object()
-        .ok_or("expected a set of package outputs")?;
-    if fields.is_empty() {
-        return Ok("Outputs      (none)".into());
-    }
-    let mut out = String::from("Outputs\n");
-    tree(&mut out, fields, "", false);
-    Ok(out.trim_end().into())
+pub fn outputs(root: &Path) -> Result<Value> {
+    export::inspect_outputs(root)
 }
 
 // A singleton array describes an Attrs<T> whose keys are only known to
@@ -312,7 +127,7 @@ fn shape(ty: &Type, dynamic: &mut bool) -> Value {
     }
 }
 
-pub(super) fn outputs(ty: &Type, tree: &Path) -> Result<Value> {
+pub(super) fn output_types(ty: &Type, tree: &Path) -> Result<Value> {
     let mut dynamic = false;
     let plan = match check::shape(ty).as_ref() {
         Type::Dyn => shape(&Type::Attrs(Box::new(Type::Dyn)), &mut dynamic),

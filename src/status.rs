@@ -15,12 +15,16 @@ struct Status {
 // Only CLI commands that check or prepare sources install a status sink.
 static STATUS: OnceLock<Status> = OnceLock::new();
 
+pub fn use_color(stream: impl IsTerminal) -> bool {
+    stream.is_terminal()
+        && std::env::var_os("NO_COLOR").is_none_or(|s| s.is_empty())
+        && std::env::var_os("TERM").is_none_or(|s| s != "dumb")
+}
+
 pub fn start(verbose: bool) {
     let _ = STATUS.set(Status {
         start: Instant::now(),
-        color: io::stderr().is_terminal()
-            && std::env::var_os("NO_COLOR").is_none_or(|s| s.is_empty())
-            && std::env::var_os("TERM").is_none_or(|s| s != "dumb"),
+        color: use_color(io::stderr()),
         verbose,
     });
 }

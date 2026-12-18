@@ -25,6 +25,9 @@
               cp src/stdlib/*.yax "$out/share/yax/std/"
             '';
             nativeCheckInputs = [ pkgs.nix pkgs.git ];
+            # Run the integration suite with "nix develop -c cargo test".
+            # A nested, empty test store cannot fetch or build its own toolchains.
+            checkFlags = [ "--skip=nix_builds::" ];
             preCheck = ''
               export NIX_REMOTE="local?root=$TMPDIR/test-store"
               export NIX_CONFIG="experimental-features = nix-command flakes

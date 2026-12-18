@@ -36,8 +36,6 @@ pub struct Export {
 pub struct Dependency {
     #[serde(rename = "__yaxInput", skip_serializing_if = "Option::is_none")]
     pub typed: Option<TypedInput>,
-    #[serde(rename = "__yaxRelease", skip_serializing_if = "Option::is_none")]
-    pub release: Option<Release>,
     pub kind: Option<String>,
     pub path: Option<String>,
     pub git: Option<String>,
@@ -54,13 +52,6 @@ pub struct Dependency {
     pub trusted: Option<String>,
     #[serde(rename = "flake")]
     pub is_flake: Option<bool>,
-}
-
-#[derive(Clone, Debug, serde::Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Release {
-    pub name: String,
-    pub version: String,
 }
 
 #[derive(Clone, Debug, serde::Serialize, Deserialize)]
@@ -111,16 +102,6 @@ fn project_inputs(expr: &mut Expr, depth: usize) -> Result<()> {
                 span: key.span.clone(),
             };
             match key.name.as_str() {
-                "CratesIo" => {
-                    let fields = std::mem::take(record);
-                    record.fields.push((
-                        vec![field("__yaxRelease")],
-                        Expr {
-                            span: expr.span.clone(),
-                            form: Form::Record(fields),
-                        },
-                    ));
-                }
                 "Flake" | "Git" | "Yax" => {
                     let kind = match key.name.as_str() {
                         "Git" => "git",

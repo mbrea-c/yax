@@ -13,8 +13,8 @@ import type { Cargo } from input::cargo;
       :map(system => {
         name: system,
         value: {
-          default: inputs.hello.${system}.bin.hello,
-          wave: inputs.hello.${system}.bin.wave,
+          default: inputs.hello.bySystem.${system}.bin.hello,
+          wave: inputs.hello.bySystem.${system}.bin.wave,
         },
       })
       :toAttrs(),

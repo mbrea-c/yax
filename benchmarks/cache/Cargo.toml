@@ -1,0 +1,11 @@
+[package]
+name = "cache-test"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+greeting = { path = "greeting" }
+
+[workspace]
+members = ["greeting", "message"]
+resolver = "2"

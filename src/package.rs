@@ -1,9 +1,10 @@
-mod cargo;
 mod contracts;
 mod export;
 mod git;
-mod inspect;
+pub mod inspect;
 mod kinds;
+mod metadata;
+mod sources;
 mod summary;
 use crate::{
     check,
@@ -24,7 +25,6 @@ use std::{
 };
 
 pub use export::{publish, reference, update};
-pub use inspect::{info, show};
 pub type Result<T, E = String> = std::result::Result<T, E>;
 fn cmd(cmd: &mut Command) -> Result<String> {
     let out = cmd
@@ -53,9 +53,12 @@ fn prefetch(url: &str) -> Result<(PathBuf, String)> {
         .as_str()
         .or_else(|| value["locked"]["narHash"].as_str())
         .ok_or("missing source hash")?;
+    Ok((physical(path)?, hash.into()))
+}
+fn physical(path: &str) -> Result<PathBuf> {
     let mut physical = PathBuf::from(path);
     // A local store can have a diverted root while reporting logical store paths.
-    if !physical.is_dir() {
+    if !physical.exists() {
         let info: Value = serde_json::from_str(&cmd(nix().args(["store", "info", "--json"]))?)
             .map_err(|e| e.to_string())?;
         let store =
@@ -67,12 +70,12 @@ fn prefetch(url: &str) -> Result<(PathBuf, String)> {
                 .join(physical.strip_prefix("/").map_err(|e| e.to_string())?);
         }
     }
-    if !physical.is_dir() {
+    if !physical.exists() {
         return Err(format!(
             "fetched source {path} is unavailable in the local filesystem"
         ));
     }
-    Ok((physical, hash.into()))
+    Ok(physical)
 }
 fn nix() -> Command {
     let mut n = Command::new("nix");
@@ -139,7 +142,6 @@ pub struct Graph {
     pub lock: Lock,
     requests: BTreeMap<String, (String, manifest::TypedInput)>,
     custom: BTreeMap<String, kinds::Binding>,
-    releases: BTreeMap<String, cargo::ReleasePin>,
 }
 fn edge(parent: &str, name: &str) -> String {
     if parent.is_empty() {
@@ -176,7 +178,6 @@ fn read_manifest(root: &Path, buf: &Buffers) -> Result<Manifest> {
 struct Resolver<'a> {
     buffers: &'a Buffers,
     old: &'a Lock,
-    replay: bool,
     update: &'a [String],
     versions: &'a mut Versions,
     specs: BTreeMap<String, (PathBuf, Dependency)>,
@@ -236,7 +237,6 @@ impl Resolver<'_> {
                 if over.follows.is_some()
                     && dep.follows.is_none()
                     && !matches!(dep.kind.as_deref(), Some("flake" | "git"))
-                    && dep.release.is_none()
                     && dep.typed.is_none()
                 {
                     let original = format!("/required/{}/{}", encoded_name(key), name);
@@ -246,7 +246,6 @@ impl Resolver<'_> {
                 }
                 if over.follows.is_some()
                     || over.typed.is_some()
-                    || over.release.is_some()
                     || over.git.is_some()
                     || over.path.is_some()
                     || over.url.is_some()
@@ -339,33 +338,6 @@ impl Resolver<'_> {
             .get(key)
             .cloned()
             .ok_or_else(|| format!("unknown followed input {key}"))?;
-        if let Some(release) = spec.release.take() {
-            let url = release.url().map_err(|e| format!("{key}: {e}"))?;
-            let pin = self.old.nix_input(key).filter(|node| {
-                node["flake"] == false
-                    && node["locked"]["type"] == "tarball"
-                    && node["locked"]["url"] == url
-            });
-            if self.replay && pin.is_none() {
-                return Err(format!(
-                    "{key}: missing or stale crates.io release. Run yax lock"
-                ));
-            }
-            let (source, hash) =
-                cargo::fetch_release(&url, pin).map_err(|e| format!("{key}: {e}"))?;
-            self.graph.releases.insert(
-                key.into(),
-                cargo::ReleasePin {
-                    release,
-                    url: url.clone(),
-                    hash,
-                },
-            );
-            self.source(key, source, "crates-io", format!("tarball+{url}"));
-            self.active.remove(key);
-            self.resolved.insert(key.into(), key.into());
-            return Ok(key.into());
-        }
         if let Some(request) = spec.typed.clone() {
             if spec.follows.is_some()
                 || spec.git.is_some()
@@ -531,7 +503,7 @@ impl Resolver<'_> {
 }
 impl Graph {
     fn raw_source(&self, id: &str) -> bool {
-        self.releases.contains_key(id) || self.git_source(id)
+        self.git_source(id)
     }
     fn git_source(&self, id: &str) -> bool {
         self.nodes
@@ -570,7 +542,6 @@ impl Graph {
             let graph = Graph {
                 requests: Default::default(),
                 custom: Default::default(),
-                releases: Default::default(),
                 aliases: Default::default(),
                 nodes: BTreeMap::new(),
                 order: vec![],
@@ -583,7 +554,6 @@ impl Graph {
             let mut r = Resolver {
                 buffers,
                 old,
-                replay: refresh.is_none(),
                 update,
                 versions: &mut versions,
                 specs: BTreeMap::new(),
@@ -617,7 +587,11 @@ impl Graph {
                         );
                     }
                 }
-                kinds::prepare(&mut graph, buffers, old, refresh)?;
+                // During export the wrapper must lock external flakes before
+                // a provider can use the selected packages for its metadata.
+                if refresh.is_none() {
+                    kinds::prepare(&mut graph, buffers, old, refresh)?;
+                }
                 return Ok(graph);
             }
             if !states.insert(versions.choices.clone()) {

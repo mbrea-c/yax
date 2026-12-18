@@ -1,8 +1,53 @@
 import type { InputKind } from input::std::inputs;
 
+pub interface RustToolchainOutput {
+  version: str,
+  bySystem: Attrs<Package>,
+}
+
+pub struct RustToolchain {
+  version: str,
+  components: List<str>,
+  targets: List<str>,
+}
+
+pub struct LockedRust {
+  version: str,
+  channel: str,
+  profile: str,
+  components: List<str>,
+  targets: List<str>,
+  source: Attrs<str>,
+}
+
+impl InputKind for RustToolchain {
+  type Locked = LockedRust;
+  type Output = dyn RustToolchainOutput;
+
+  defaults() = { version: "", components: [], targets: [] },
+  scope(self) = builtins.toJSON(self),
+  metadata(self) = { rust: "" },
+  resolve(ctx) = {
+    entries: { rust: ctx.metadata.rust as LockedRust },
+    bindings: ctx.requests:mapAttrs((id, request) => "rust"),
+  },
+  materialize(lock, ctx) = {
+    version: lock.version,
+    bySystem: ctx.pkgsBySystem:mapAttrs((system, pkgs) =>
+      (import ./toolchain.nix)({ pkgs, lock, system }) as Package),
+  },
+}
+
 pub struct Cargo {
   manifest: str,
   package: str,
+  git: str,
+  branch: str,
+  rev: str,
+  crate: str,
+  version: str,
+  registry: str,
+  toolchainVersion: str,
 }
 
 pub struct LockedCargo {
@@ -10,18 +55,52 @@ pub struct LockedCargo {
   package: str,
   version: str,
   bins: Attrs<List<str>>,
+  toolchain: LockedRust,
 }
 
-pub struct CargoOutputs {
+pub struct CargoSystem {
   bin: Attrs<Package>,
+  toolchain: Package,
+}
+
+pub struct CargoOutput {
+  source: path | str,
+  bySystem: Attrs<CargoSystem>,
+  configure: any,
+}
+
+impl CargoOutput {
+  withCrateCache(self): Self = self:withOverrides(_ => { yaxCrateCache: true }),
+  withOverrides(self, f: any -> Attrs<any>): Self = let
+    variant = self.configure(f);
+  in CargoOutput {
+    source: self.source,
+    bySystem: variant.bySystem as Attrs<CargoSystem>,
+    configure: variant.configure,
+  },
 }
 
 impl InputKind for Cargo {
   type Locked = LockedCargo;
-  type Output = Attrs<CargoOutputs>;
+  type Output = CargoOutput;
 
-  defaults() = { manifest: "Cargo.toml", package: "" },
-  scope(self) = self.manifest,
+  defaults() = {
+    manifest: "Cargo.toml", package: "", git: "", rev: "", branch: "",
+    crate: "", version: "", registry: "", toolchainVersion: "",
+  },
+  scope(self) = if self.toolchainVersion == "" then self.manifest
+                else self.manifest + "@" + self.toolchainVersion,
+  source(self) =
+    if self.git != "" then
+      if self.crate + self.registry + self.version != "" then builtins.throw("choose git or a registry release")
+      else { git: self.git, branch: self.branch, rev: self.rev }
+    else if self.branch + self.rev != "" then builtins.throw("branch and rev require git")
+    else if self.crate != "" then {
+      adapter: "registry", name: self.crate, registry: self.registry,
+      range: if self.version == "" then "*" else self.version,
+    }
+    else if self.registry + self.version != "" then builtins.throw("version and registry require crate")
+    else {},
   lockFiles(self) =
     if self.manifest:baseNameOf() == "Cargo.toml" then {
       manifest: self.manifest,
@@ -46,14 +125,18 @@ impl InputKind for Cargo {
         if builtins.hasAttr("source", p) then false
         else if p.name == name then p.version == member.version
         else false;
+      compiler = workspace.toolchain.version;
     in {
       name,
       value: LockedCargo {
         manifest: request.manifest,
         package: name,
-        version: if builtins.any(matches, lock.package) then member.version as str
+        version: if builtins.lessThan(builtins.compareVersions(compiler, member.minimum), 0) then
+                   builtins.throw("${id}: ${name} requires rust-version ${member.minimum}, selected ${compiler}")
+                 else if builtins.any(matches, lock.package) then member.version as str
                  else builtins.throw("Cargo.lock is stale for ${name} ${member.version}"),
         bins: member.bins as Attrs<List<str>>,
+        toolchain: workspace.toolchain as LockedRust,
       },
     });
   in {
@@ -62,10 +145,12 @@ impl InputKind for Cargo {
   },
 
   materialize(lock, ctx) = let
-    build = import ./build.nix;
-  in ctx.pkgsBySystem:mapAttrs((system, pkgs) => CargoOutputs {
-    bin: lock.bins:mapAttrs((bin, features) => build({ pkgs, lock, ctx, bin, features }) as Package),
-  }),
+    app = (import ./build.nix)({ lock, ctx });
+  in CargoOutput {
+    source: ctx.source,
+    bySystem: app.bySystem as Attrs<CargoSystem>,
+    configure: app.configure,
+  },
 }
 
 { package.name: "cargo", outputs: inputs => {} }

@@ -171,8 +171,8 @@ fn snapshot_package(root: &Path, update: Option<&[String]>) -> Result<Stage> {
         }
         let mut args = String::new();
         for (name, child) in &n.edges {
-            let provider = if let Some(binding) = graph.custom.get(child) {
-                binding.expression.clone()
+            let provider = if graph.requests.contains_key(child) {
+                format!("yaxTyped.{}", quote(child))
             } else if let Some(path) = nix_target(&graph, child) {
                 let name = fname(&edge(id, name));
                 if name != path {
@@ -264,8 +264,12 @@ fn snapshot_package(root: &Path, update: Option<&[String]>) -> Result<Stage> {
         }
         overrides(&mut wrapper, &graph, id, &key, &dep.inputs)?;
     }
-    wrapper.push_str(&format!("outputs = external: let\n  yaxPackageInputs = {{ {input_scopes} }};\n  yaxOwnedImport = builtins.scopedImport {{ inherit yaxPackageInputs yaxOwnedImport; }};\n{values}in root // {{ yaxTypeSignatures = builtins.fromJSON (builtins.readFile ./yax-interface.json); }};\n}}\n"));
-    fs::write(tree.join("flake.nix"), wrapper).map_err(ioerr)?;
+    let emit = |typed: &str| {
+        format!(
+            "{wrapper}outputs = external: let\n  yaxTyped = {{ {typed} }};\n  yaxPackageInputs = {{ {input_scopes} }};\n  yaxOwnedImport = builtins.scopedImport {{ inherit yaxPackageInputs yaxOwnedImport; }};\n{values}in root // {{ yaxTypeSignatures = builtins.fromJSON (builtins.readFile ./yax-interface.json); }};\n}}\n"
+        )
+    };
+    fs::write(tree.join("flake.nix"), emit("")).map_err(ioerr)?;
     let lockfile = tree.join("flake.lock");
     if !graph.lock.nix.is_null() {
         fs::write(&lockfile, json(&graph.lock.nix)?).map_err(ioerr)?;
@@ -301,6 +305,16 @@ fn snapshot_package(root: &Path, update: Option<&[String]>) -> Result<Stage> {
     if update.is_none() && root.join("yax.lock").exists() && existing_nix != graph.lock.nix {
         return Err("Nix flake inputs changed. Run yax lock to record their pins".into());
     }
+    if update.is_some() {
+        kinds::prepare(&mut graph, &buffers, &Lock::read(root)?, update)?;
+    }
+    if !graph.custom.is_empty() {
+        let mut typed = String::new();
+        for (id, binding) in &graph.custom {
+            typed.push_str(&format!("  {} = {};\n", quote(id), binding.expression));
+        }
+        fs::write(tree.join("flake.nix"), emit(&typed)).map_err(ioerr)?;
+    }
     // The provider inspected the prefetched tree. Nix must build from that
     // exact tree, including when an existing flake lock is reused.
     for id in reachable.iter().filter(|id| graph.raw_source(id)) {
@@ -308,16 +322,6 @@ fn snapshot_package(root: &Path, update: Option<&[String]>) -> Result<Stage> {
             .lock
             .nix_input(id)
             .ok_or_else(|| format!("{id}: missing source input in the Nix lock"))?;
-        if let Some(pin) = graph.releases.get(id) {
-            if node["flake"] != false
-                || node["locked"]["type"] != "tarball"
-                || node["locked"]["narHash"] != pin.hash
-                || node["locked"]["url"] != pin.url
-            {
-                return Err(format!("{id}: crates.io release and Nix lock disagree"));
-            }
-            continue;
-        }
         let pin = &graph.lock.pins[id];
         if node["flake"] != false
             || node["locked"]["rev"] != pin.rev
@@ -444,7 +448,7 @@ impl Stage {
 // snapshot. The temporary flake is discarded after inspection.
 pub(super) fn inspect_outputs(root: &Path) -> Result<Value> {
     let (prepared, _) = snapshot_package(&absolute(root), None)?.compile()?;
-    super::inspect::outputs(&prepared.outputs, &prepared.tree)
+    super::inspect::output_types(&prepared.outputs, &prepared.tree)
 }
 
 pub fn update(root: &Path, refresh: &[String]) -> Result<()> {

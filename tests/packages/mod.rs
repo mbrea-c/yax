@@ -442,14 +442,14 @@ fn follows_descendants_of_external_flakes_without_repinning() {
     ok(w.cli(&["lock"]));
     let lock: Value = serde_json::from_str(&w.read("yax.lock")).unwrap();
     let root_inputs = &lock["nix"]["nodes"]["root"]["inputs"];
-    let info: Value = serde_json::from_str(&ok(w.cli(&["info", "--json"]))).unwrap();
+    let info: Value = serde_json::from_str(&ok(w.cli(&["info", "inputs", "--json"]))).unwrap();
     assert_eq!(info["inputs"]["alias"]["follows"], "nested/origin/leaf");
     assert_eq!(
         info["inputs"]["consumer"]["inputs"]["leaf"]["follows"],
         "alias"
     );
     let leaf: Value =
-        serde_json::from_str(&ok(w.cli(&["info", "consumer/leaf", "--json"]))).unwrap();
+        serde_json::from_str(&ok(w.cli(&["info", "inputs", "consumer/leaf", "--json"]))).unwrap();
     assert_eq!(leaf["follows"], "nested/origin/leaf");
     assert_eq!(leaf["locked"]["type"], "path");
     let path = root_inputs["alias"].as_array().unwrap();

@@ -64,7 +64,7 @@ Item::render(Item { label: "ready" })
 fn info_keeps_a_request_separate_from_its_shared_locked_entry() {
     let w = setup();
     ok(w.cli(&["lock"]));
-    let data: Value = serde_json::from_str(&ok(w.cli(&["info", "--json"]))).unwrap();
+    let data: Value = serde_json::from_str(&ok(w.cli(&["info", "inputs", "--json"]))).unwrap();
     let inputs = &data["inputs"];
     for (id, repo) in [("a", "weave"), ("b", "docshow")] {
         assert_eq!(inputs[id]["kind"], "Mirror");
@@ -72,7 +72,7 @@ fn info_keeps_a_request_separate_from_its_shared_locked_entry() {
         assert_eq!(inputs[id]["entry"], "shared");
         assert_eq!(inputs[id]["locked"], "2");
     }
-    assert!(ok(w.cli(&["info", "a"])).contains("weave"));
+    assert!(ok(w.cli(&["info", "inputs", "a"])).contains("weave"));
 }
 
 #[test]
@@ -363,75 +363,70 @@ Counter::zero()
 }
 
 #[test]
-fn crates_io_rejects_bad_coordinates_before_fetching() {
+fn registry_coordinates_are_owned_by_the_provider() {
     let w = Workspace::new();
-    let manifest = r#"{
-        inputs.src: CratesIo { name: "ripgrep", version: "14.1.1" },
-        outputs: inputs => { path: inputs.src.outPath },
-    }"#;
-    w.write("package.yax", &manifest.replace("ripgrep", "../escape"));
-    fails(w.cli(&["lock"]), "invalid crates.io package name");
-    w.write("package.yax", &manifest.replace("14.1.1", "^14"));
-    fails(w.cli(&["lock"]), "exact crates.io version");
-    w.write("package.yax", manifest);
-    fails(w.cli(&["check"]), "missing or stale crates.io release");
+    cargo_provider(&w);
+    let root = r#"import type { Cargo } from input::cargo;
+      { inputs.cargo: Yax {path:"./cargo"},
+        inputs.tools: Cargo { crate: "../escape", version: "^14" },
+        outputs: _ => {} }"#;
+    w.write("package.yax", root);
+    fails(w.cli(&["lock"]), "invalid registry package name");
+    w.write(
+        "package.yax",
+        &root.replace("../escape", "ripgrep").replace("^14", "bogus"),
+    );
+    fails(w.cli(&["lock"]), "invalid version requirement");
+    w.write(
+        "package.yax",
+        &root.replace("tools: Cargo", "tools: CratesIo"),
+    );
+    fails(w.cli(&["lock"]), "unknown input constructor");
 }
 
 #[test]
 #[ignore = "downloads a published crate from crates.io"]
-fn crates_io_release_provides_a_locked_cargo_package() {
+fn registry_range_replays_the_selected_archive() {
     let w = Workspace::new();
     cargo_provider(&w);
-    let manifest = r#"import type { Cargo } from input::cargo;
+    w.write(
+        "package.yax",
+        r#"import type { Cargo } from input::cargo;
     {
-        inputs.cargo: Yax { path: "./cargo" },
-        inputs.release: CratesIo { name: "ripgrep", version: "14.1.1" },
-        inputs.tools: Cargo { inputs.src.follows: "release" },
-        outputs: inputs => { rg: inputs.tools.x86_64-linux.bin.rg, hash: inputs.release.narHash },
-    }"#;
-    w.write("package.yax", manifest);
+        inputs.cargo: Yax {path:"./cargo"},
+        inputs.tools: Cargo {crate:"ripgrep",version:"^14"},
+        outputs: inputs => { rg:inputs.tools.bySystem.x86_64-linux.bin.rg },
+    }"#,
+    );
     ok(w.cli(&["lock"]));
     let before = w.read("yax.lock");
-    let lock: Value = serde_json::from_str(&before).unwrap();
-    let nodes = &lock["nix"]["nodes"];
-    let node = &nodes[nodes["root"]["inputs"]["release"].as_str().unwrap()];
-    assert_eq!(node["flake"], false);
-    assert_eq!(
-        node["locked"]["url"],
-        "https://static.crates.io/crates/ripgrep/ripgrep-14.1.1.crate"
-    );
+    let info: Value =
+        serde_json::from_str(&ok(w.cli(&["info", "inputs", "tools", "--json"]))).unwrap();
+    assert_eq!(info["kind"], "Cargo");
     assert!(
-        node["locked"]["narHash"]
+        info["origin"]["version"]
             .as_str()
             .unwrap()
-            .starts_with("sha256-")
+            .starts_with("14.")
     );
-    let scope = lock["scopes"].as_object().unwrap().values().next().unwrap();
-    assert_eq!(scope["source"], "release");
-    let info: Value = serde_json::from_str(&ok(w.cli(&["info", "tools/src", "--json"]))).unwrap();
-    assert_eq!(info["kind"], "CratesIo");
-    assert_eq!(info["name"], "ripgrep");
-    assert_eq!(info["version"], "14.1.1");
-    assert_eq!(
-        scope["selection"]["entries"]["ripgrep"]["bins"],
-        json!({"rg":[]})
-    );
+    assert_eq!(info["origin"]["sha256"].as_str().unwrap().len(), 64);
+    assert_eq!(info["origin"]["version"], info["locked"]["version"]);
+    assert_eq!(info["locked"]["bins"], json!({"rg":[]}));
     ok(w.cli(&["lock"]));
-    assert_eq!(before, w.read("yax.lock"));
-    ok(w.cli(&["check"]));
-    w.write("package.yax", &manifest.replace("14.1.1", "14.1.0"));
-    fails(w.cli(&["check"]), "missing or stale crates.io release");
+    assert_eq!(w.read("yax.lock"), before);
 }
 
 fn cargo_provider(w: &Workspace) {
-    w.write(
-        "cargo/package.yax",
-        include_str!("../providers/cargo/package.yax"),
-    );
-    w.write(
-        "cargo/build.nix",
-        include_str!("../providers/cargo/build.nix"),
-    );
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("providers/cargo");
+    for item in std::fs::read_dir(src).unwrap() {
+        let file = item.unwrap().path();
+        if file.is_file() {
+            w.write(
+                &format!("cargo/{}", file.file_name().unwrap().to_str().unwrap()),
+                &std::fs::read_to_string(file).unwrap(),
+            );
+        }
+    }
 }
 
 const HELLO_MANIFEST: &str = include_str!("../examples/cargo/hello/Cargo.toml");
@@ -454,68 +449,189 @@ fn hello_source(w: &Workspace, prefix: &str) {
 }
 
 #[test]
-fn info_reports_the_selected_package_and_show_expands_the_output_systems() {
+fn followed_selections_are_available_before_materialization() {
     let w = Workspace::new();
-    cargo_provider(&w);
-    hello_source(&w, "");
     w.write(
         "package.yax",
-        r#"import type { Cargo } from input::cargo;
+        r#"
+import type { InputKind } from input::std::inputs;
+pub struct Link { group: str, suffix: str }
+impl InputKind for Link {
+  type Locked = str;
+  type Output = str;
+  scope(self) = self.group,
+  resolve(ctx) = {
+    bindings: ctx.requests:mapAttrs((id, spec) => id),
+    entries: ctx.requests:mapAttrs((id, spec) => let
+      edges = builtins.getAttr(id, ctx.deps);
+      prefix = if builtins.hasAttr("parent", edges) then edges.parent as str else "";
+    in prefix + spec.suffix),
+  },
+  materialize(lock, ctx) = builtins.throw("output was forced during resolution"),
+}
+{
+  inputs.a: Link { group:"a", suffix:"!", inputs.parent.follows:"m" },
+  inputs.m: Link { group:"m", suffix:"b", inputs.parent.follows:"z" },
+  inputs.z: Link { group:"z", suffix:"a" },
+  outputs: _ => {},
+}"#,
+    );
+    let original = w.read("package.yax");
+    let selected = || {
+        let info: Value =
+            serde_json::from_str(&ok(w.cli(&["info", "inputs", "a", "--json"]))).unwrap();
+        info["locked"].clone()
+    };
+    ok(w.cli(&["lock"]));
+    assert_eq!(selected(), "ab!");
+    w.write(
+        "package.yax",
+        &original.replace("suffix:\"a\"", "suffix:\"x\""),
+    );
+    fails(w.cli(&["check"]), "yax lock");
+    ok(w.cli(&["lock"]));
+    assert_eq!(selected(), "xb!");
+    let before = w.read("yax.lock");
+    w.write(
+        "package.yax",
+        &original.replace("group:\"z\"", "group:\"a\""),
+    );
+    fails(
+        w.cli(&["lock"]),
+        "cyclic dependency between resolution scopes",
+    );
+    assert_eq!(w.read("yax.lock"), before);
+}
+
+mod nix_builds {
+    use super::*;
+
+    #[test]
+    #[ignore = "resolves a Python dependency from PyPI"]
+    fn uv_generates_and_replays_a_consumer_lock() {
+        let w = Workspace::new();
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for path in ["package.yax", "pyproject.toml", "src/hello/__init__.py"] {
+            let content = std::fs::read_to_string(repo.join("examples/uv").join(path)).unwrap();
+            w.write(path, &content.replace("../../providers/uv", "./provider"));
+        }
+        for path in ["package.yax", "metadata.py", "uv.nix", "build.nix"] {
+            let content = std::fs::read_to_string(repo.join("providers/uv").join(path)).unwrap();
+            w.write(&format!("provider/{path}"), &content);
+        }
+        ok(w.cli(&["lock"]));
+        let saved = w.read("yax.lock");
+        let lock: Value = serde_json::from_str(&saved).unwrap();
+        let scope = lock["scopes"].as_object().unwrap().values().next().unwrap();
+        assert!(
+            scope["generated"]["uv.lock"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("click")
+        );
+        ok(w.cli(&["check"]));
+        let out = ok(w.cli(&["build", "--", "--no-link", "--print-out-paths"]));
+        let script = format!("{}/bin/hello", out.trim());
+        assert_eq!(ok(support::run(&w.0, &script, &[])).trim(), "Hello from uv");
+        assert_eq!(w.read("yax.lock"), saved);
+        assert!(!w.0.join("uv.lock").exists());
+    }
+
+    #[test]
+    fn uv_example_exports_a_runnable_script_and_environment() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/uv");
+        let exe = env!("CARGO_BIN_EXE_yax");
+        let before = std::fs::read(root.join("yax.lock")).unwrap();
+        let env = ok(support::run(
+            &root,
+            exe,
+            &["build", "--", "--no-link", "--print-out-paths"],
+        ));
+        let script = std::path::Path::new(env.trim()).join("bin/hello");
+        assert_eq!(
+            ok(support::run(&root, script.to_str().unwrap(), &[])).trim(),
+            "Hello from uv"
+        );
+        let info: Value = serde_json::from_str(&ok(support::run(
+            &root,
+            exe,
+            &["info", "inputs", "hello", "--json"],
+        )))
+        .unwrap();
+        assert_eq!(info["locked"]["scripts"], json!(["hello"]));
+        assert_eq!(std::fs::read(root.join("yax.lock")).unwrap(), before);
+    }
+
+    #[test]
+    fn info_reports_the_selected_package_and_expands_the_output_systems() {
+        let w = Workspace::new();
+        cargo_provider(&w);
+        hello_source(&w, "");
+        w.write(
+            "package.yax",
+            r#"import type { Cargo } from input::cargo;
     {
         inputs.cargo: Yax { path: "./cargo" },
         inputs.tools: Cargo {},
         outputs: inputs => {
             packages: ["x86_64-linux", "aarch64-linux"]:map(system => {
-                name: system, value: { default: inputs.tools.${system}.bin.hello }
+                name: system, value: { default: inputs.tools.bySystem.${system}.bin.hello }
             }):toAttrs(),
         },
     }"#,
-    );
-    fails(w.cli(&["info"]), "yax lock");
-    assert!(!w.0.join("yax.lock").exists());
-    ok(w.cli(&["lock"]));
-    let before = w.read("yax.lock");
-    let details: Value = serde_json::from_str(&ok(w.cli(&["info", "tools", "--json"]))).unwrap();
-    assert_eq!(details["kind"], "Cargo");
-    assert_eq!(details["source"], ".");
-    assert_eq!(details["request"]["manifest"], "Cargo.toml");
-    assert_eq!(details["entry"], "hello");
-    assert_eq!(details["locked"]["version"], "0.1.0");
-    assert_eq!(details["locked"]["bins"], json!({"hello":[], "wave":[]}));
-    assert_eq!(details["lockFiles"]["cargo"]["path"], "Cargo.lock");
-    assert_eq!(details["outputType"], "Attrs<CargoOutputs>");
-    let text = ok(w.cli(&["info", "tools"]));
-    assert!(
-        text.contains("bin.hello") && text.contains("bin.wave"),
-        "{text}"
-    );
-    let outputs: Value = serde_json::from_str(&ok(w.cli(&["show", "--json"]))).unwrap();
-    assert_eq!(outputs["packages"]["aarch64-linux"]["default"], "Package");
-    w.write("src/bin/added.rs", "fn main() {}");
-    fails(w.cli(&["info", "tools"]), "yax lock");
-    fails(w.cli(&["show"]), "yax lock");
-    assert_eq!(w.read("yax.lock"), before);
-}
+        );
+        fails(w.cli(&["info", "inputs"]), "yax lock");
+        assert!(!w.0.join("yax.lock").exists());
+        ok(w.cli(&["lock"]));
+        let before = w.read("yax.lock");
+        let details: Value =
+            serde_json::from_str(&ok(w.cli(&["info", "inputs", "tools", "--json"]))).unwrap();
+        assert_eq!(details["kind"], "Cargo");
+        assert_eq!(details["source"], ".");
+        assert_eq!(details["request"]["manifest"], "Cargo.toml");
+        assert_eq!(details["entry"], "hello");
+        assert_eq!(details["locked"]["version"], "0.1.0");
+        assert_eq!(details["locked"]["bins"], json!({"hello":[], "wave":[]}));
+        assert_eq!(details["lockFiles"]["cargo"]["path"], "Cargo.lock");
+        assert_eq!(details["outputType"], "CargoOutput");
+        let text = ok(w.cli(&["info", "inputs", "tools"]));
+        assert!(
+            text.contains("bin.hello") && text.contains("bin.wave"),
+            "{text}"
+        );
+        let outputs: Value =
+            serde_json::from_str(&ok(w.cli(&["info", "outputs", "--json"]))).unwrap();
+        assert_eq!(outputs["packages"]["aarch64-linux"]["default"], "Package");
+        w.write("src/bin/added.rs", "fn main() {}");
+        fails(w.cli(&["info", "inputs", "tools"]), "yax lock");
+        fails(w.cli(&["info", "outputs"]), "yax lock");
+        assert_eq!(w.read("yax.lock"), before);
+    }
 
-#[test]
-fn cargo_inputs_are_lazy_by_system_and_binary() {
-    let w = Workspace::new();
-    cargo_provider(&w);
-    hello_source(&w, "");
-    w.write(
-        "pkgs/package.yax",
-        r#"{ outputs: _ => { legacyPackages: import ./mock.nix } }"#,
-    );
-    w.write(
+    #[test]
+    fn cargo_inputs_are_lazy_by_system_and_binary() {
+        let w = Workspace::new();
+        cargo_provider(&w);
+        hello_source(&w, "");
+        w.write(
+            "pkgs/package.yax",
+            r#"{ outputs: _ => { legacyPackages: import ./mock.nix } }"#,
+        );
+        w.write(
         "pkgs/mock.nix",
         r#"
 let
   forSystem = system: {
     lib.cleanSourceWith = args: args.src;
+    lib.unique = values: values;
+    stdenv.buildPlatform.isLinux = system == "linux";
+    writeShellScript = name: body: "wrapper";
     rustPlatform.buildRustPackage = args: if args.pname == "wave" then throw "forced unused binary" else {
       type = "derivation";
       inherit system;
       inherit (args) pname;
+      features = args.requiredSystemFeatures or [];
+      wrapper = (args.env or {}).RUSTC_WRAPPER or null;
     };
   };
 in {
@@ -525,9 +641,9 @@ in {
 }
 "#,
     );
-    w.write(
-        "package.yax",
-        r#"
+        w.write(
+            "package.yax",
+            r#"
 import type { Cargo } from input::cargo;
 {
   inputs.cargo: Yax { path: "./cargo" },
@@ -535,62 +651,88 @@ import type { Cargo } from input::cargo;
   inputs.tools: Cargo {},
   outputs: inputs => {
     tools: inputs.tools,
-    pick: system => inputs.tools.${system}.bin.hello,
-    linux: inputs.tools.x86_64-linux.bin.hello,
+    cached: inputs.tools:withCrateCache():withOverrides(_ => {
+      requiredSystemFeatures: ["big-parallel"],
+    }),
+    conflicting: inputs.tools:withOverrides(_ => {
+      env.RUSTC_WRAPPER: "sccache",
+    }):withCrateCache(),
+    pick: system => inputs.tools.bySystem.${system}.bin.hello,
+    linux: inputs.tools.bySystem.x86_64-linux.bin.hello,
   },
 }"#,
-    );
-    ok(w.cli(&["lock"]));
-    let before = w.read("yax.lock");
-    let types = ok(w.cli(&["check"]));
-    assert!(types.contains("tools: Attrs<CargoOutputs>"), "{types}");
-    assert!(types.contains("linux: Package"), "{types}");
-    ok(w.cli(&["export", "-o", "release"]));
-    let expr = "((import ./release/flake.nix).outputs { self = {}; })";
-    assert_eq!(
-        w.eval(&format!("builtins.attrNames {expr}.tools")),
-        json!(["aarch64-darwin", "unused", "x86_64-linux"])
-    );
-    assert_eq!(w.eval(&format!("{expr}.linux.system")), json!("linux"));
-    assert_eq!(
-        w.eval(&format!(r#"({expr}.pick "aarch64-darwin").system"#)),
-        json!("mac")
-    );
-    fails(
-        w.nix(&format!("{expr}.tools.unused.bin.hello")),
-        "forced unused system",
-    );
-    assert_eq!(
-        w.eval(&format!("builtins.attrNames {expr}.tools.x86_64-linux.bin")),
-        json!(["hello", "wave"])
-    );
-    fails(
-        w.nix(&format!("{expr}.tools.x86_64-linux.bin.wave")),
-        "forced unused binary",
-    );
-    w.write("src/bin/extra.rs", "fn main() {}");
-    fails(w.cli(&["check"]), "yax lock");
-    assert_eq!(w.read("yax.lock"), before);
-    ok(w.cli(&["lock"]));
-    let lock: Value = serde_json::from_str(&w.read("yax.lock")).unwrap();
-    let scope = lock["scopes"].as_object().unwrap().values().next().unwrap();
-    assert_eq!(
-        scope["selection"]["entries"]["hello"]["bins"],
-        json!({"extra": [], "hello": [], "wave": []})
-    );
-}
-
-#[test]
-fn cargo_requests_share_one_workspace_but_keep_separate_locks() {
-    let w = Workspace::new();
-    cargo_provider(&w);
-    for name in ["one", "two"] {
-        hello_source(&w, &format!("{name}/"));
-        w.write(&format!("{name}/greeting/src/bin/hello.rs"), "fn main() {}");
+        );
+        ok(w.cli(&["lock"]));
+        let before = w.read("yax.lock");
+        let types = ok(w.cli(&["check"]));
+        assert!(types.contains("tools: CargoOutput"), "{types}");
+        assert!(types.contains("linux: Package"), "{types}");
+        ok(w.cli(&["export", "-o", "release"]));
+        let expr = "((import ./release/flake.nix).outputs { self = {}; })";
+        assert_eq!(
+            w.eval(&format!("builtins.attrNames {expr}.tools.bySystem")),
+            json!(["aarch64-darwin", "unused", "x86_64-linux"])
+        );
+        assert_eq!(w.eval(&format!("{expr}.linux.system")), json!("linux"));
+        assert_eq!(w.eval(&format!("{expr}.linux.features")), json!([]));
+        assert_eq!(w.eval(&format!("{expr}.linux.wrapper")), Value::Null);
+        let cached = format!("{expr}.cached.bySystem.x86_64-linux.bin.hello");
+        assert_eq!(w.eval(&format!("{cached}.wrapper")), json!("wrapper"));
+        assert_eq!(
+            w.eval(&format!("{cached}.features")),
+            json!(["big-parallel", "recursive-nix"])
+        );
+        fails(
+            w.nix(&format!(
+                "{expr}.conflicting.bySystem.x86_64-linux.bin.hello"
+            )),
+            "cannot compose another Rust compiler wrapper",
+        );
+        fails(
+            w.nix(&format!("{expr}.cached.bySystem.aarch64-darwin.bin.hello")),
+            "Linux builder",
+        );
+        assert_eq!(
+            w.eval(&format!(r#"({expr}.pick "aarch64-darwin").system"#)),
+            json!("mac")
+        );
+        fails(
+            w.nix(&format!("{expr}.tools.bySystem.unused.bin.hello")),
+            "forced unused system",
+        );
+        assert_eq!(
+            w.eval(&format!(
+                "builtins.attrNames {expr}.tools.bySystem.x86_64-linux.bin"
+            )),
+            json!(["hello", "wave"])
+        );
+        fails(
+            w.nix(&format!("{expr}.tools.bySystem.x86_64-linux.bin.wave")),
+            "forced unused binary",
+        );
+        w.write("src/bin/extra.rs", "fn main() {}");
+        fails(w.cli(&["check"]), "yax lock");
+        assert_eq!(w.read("yax.lock"), before);
+        ok(w.cli(&["lock"]));
+        let lock: Value = serde_json::from_str(&w.read("yax.lock")).unwrap();
+        let scope = lock["scopes"].as_object().unwrap().values().next().unwrap();
+        assert_eq!(
+            scope["selection"]["entries"]["hello"]["bins"],
+            json!({"extra": [], "hello": [], "wave": []})
+        );
     }
-    w.write(
-        "package.yax",
-        r#"
+
+    #[test]
+    fn cargo_requests_share_one_workspace_but_keep_separate_locks() {
+        let w = Workspace::new();
+        cargo_provider(&w);
+        for name in ["one", "two"] {
+            hello_source(&w, &format!("{name}/"));
+            w.write(&format!("{name}/greeting/src/bin/hello.rs"), "fn main() {}");
+        }
+        w.write(
+            "package.yax",
+            r#"
 import type { Cargo } from input::cargo;
 {
   inputs.cargo: Yax { path: "./cargo" },
@@ -600,54 +742,54 @@ import type { Cargo } from input::cargo;
   inputs.c: Cargo { manifest: "two/Cargo.toml" },
   outputs: { a, b, ... } => { first: a, second: b },
 }"#,
-    );
-    ok(w.cli(&["lock"]));
-    let before = w.read("yax.lock");
-    let lock: Value = serde_json::from_str(&before).unwrap();
-    let scopes = lock["scopes"].as_object().unwrap();
-    assert_eq!(scopes.len(), 2);
-    let one = scopes
-        .values()
-        .find(|s| s["requests"]["a"].is_object())
-        .unwrap();
-    assert!(one["requests"]["b"].is_object());
-    assert_eq!(
-        one["selection"]["bindings"],
-        json!({"a":"hello","alias":"hello","b":"greeting"})
-    );
-    assert_eq!(one["selection"]["entries"].as_object().unwrap().len(), 2);
-    assert_eq!(one["selection"]["entries"]["hello"]["version"], "0.1.0");
-    assert_eq!(
-        one["selection"]["entries"]["greeting"]["bins"],
-        json!({"hello": []})
-    );
-    assert_eq!(one["lockFiles"]["a"]["cargo"]["path"], "one/Cargo.lock");
-    assert_eq!(one["lockFiles"]["a"]["manifest"]["path"], "one/Cargo.toml");
-    let (other, old) = scopes
-        .iter()
-        .find(|(_, s)| s["requests"]["c"].is_object())
-        .unwrap();
-    w.write("one/Cargo.lock", &HELLO_LOCK.replace("0.1.0", "1.0.0"));
-    fails(w.cli(&["lock"]), "Cargo.lock is stale");
-    assert_eq!(w.read("yax.lock"), before);
-    w.write("one/Cargo.lock", "invalid = [");
-    fails(w.cli(&["check"]), "yax lock");
-    fails(w.cli(&["lock"]), "TOML");
-    assert_eq!(w.read("yax.lock"), before);
-    w.write("one/Cargo.lock", &format!("{HELLO_LOCK}\n# local change\n"));
-    ok(w.cli(&["update", "a"]));
-    let new: Value = serde_json::from_str(&w.read("yax.lock")).unwrap();
-    assert_eq!(new["scopes"][other], *old);
-    w.write("one/Cargo.toml", "[bogus]\n");
-    fails(w.cli(&["check"]), "yax lock");
-    fails(w.cli(&["lock"]), "Cargo.toml");
-}
+        );
+        ok(w.cli(&["lock"]));
+        let before = w.read("yax.lock");
+        let lock: Value = serde_json::from_str(&before).unwrap();
+        let scopes = lock["scopes"].as_object().unwrap();
+        assert_eq!(scopes.len(), 2);
+        let one = scopes
+            .values()
+            .find(|s| s["requests"]["a"].is_object())
+            .unwrap();
+        assert!(one["requests"]["b"].is_object());
+        assert_eq!(
+            one["selection"]["bindings"],
+            json!({"a":"hello","alias":"hello","b":"greeting"})
+        );
+        assert_eq!(one["selection"]["entries"].as_object().unwrap().len(), 2);
+        assert_eq!(one["selection"]["entries"]["hello"]["version"], "0.1.0");
+        assert_eq!(
+            one["selection"]["entries"]["greeting"]["bins"],
+            json!({"hello": []})
+        );
+        assert_eq!(one["lockFiles"]["a"]["cargo"]["path"], "one/Cargo.lock");
+        assert_eq!(one["lockFiles"]["a"]["manifest"]["path"], "one/Cargo.toml");
+        let (other, old) = scopes
+            .iter()
+            .find(|(_, s)| s["requests"]["c"].is_object())
+            .unwrap();
+        w.write("one/Cargo.lock", &HELLO_LOCK.replace("0.1.0", "1.0.0"));
+        fails(w.cli(&["lock"]), "Cargo.lock is stale");
+        assert_eq!(w.read("yax.lock"), before);
+        w.write("one/Cargo.lock", "invalid = [");
+        fails(w.cli(&["check"]), "yax lock");
+        fails(w.cli(&["lock"]), "TOML");
+        assert_eq!(w.read("yax.lock"), before);
+        w.write("one/Cargo.lock", &format!("{HELLO_LOCK}\n# local change\n"));
+        ok(w.cli(&["update", "a"]));
+        let new: Value = serde_json::from_str(&w.read("yax.lock")).unwrap();
+        assert_eq!(new["scopes"][other], *old);
+        w.write("one/Cargo.toml", "[bogus]\n");
+        fails(w.cli(&["check"]), "yax lock");
+        fails(w.cli(&["lock"]), "Cargo.toml");
+    }
 
-#[test]
-fn cargo_requires_a_confined_manifest_lock_and_known_package() {
-    let w = Workspace::new();
-    cargo_provider(&w);
-    let root = r#"import type { Cargo } from input::cargo;
+    #[test]
+    fn cargo_requires_a_confined_manifest_lock_and_known_package() {
+        let w = Workspace::new();
+        cargo_provider(&w);
+        let root = r#"import type { Cargo } from input::cargo;
 {
   inputs.cargo: Yax { path: "./cargo" },
   inputs.toolchain: Yax { path: "./pkgs" },
@@ -656,81 +798,81 @@ fn cargo_requires_a_confined_manifest_lock_and_known_package() {
     manifest: "hello/Cargo.toml",
     package: "hello",
   },
-  outputs: inputs => { packages.x86_64-linux.default: inputs.hello.x86_64-linux.bin.hello },
+  outputs: inputs => { packages.x86_64-linux.default: inputs.hello.bySystem.x86_64-linux.bin.hello },
 }"#;
-    w.write(
-        "pkgs/package.yax",
-        r#"{ outputs: _ => { legacyPackages.x86_64-linux: import ./mock.nix } }"#,
-    );
-    w.write(
-        "pkgs/mock.nix",
-        r#"{
+        w.write(
+            "pkgs/package.yax",
+            r#"{ outputs: _ => { legacyPackages.x86_64-linux: import ./mock.nix } }"#,
+        );
+        w.write(
+            "pkgs/mock.nix",
+            r#"{
       lib.cleanSourceWith = args: args.src;
       rustPlatform.buildRustPackage = args: args // { type = "derivation"; };
     }"#,
-    );
-    w.write("hello/Cargo.toml", HELLO_MANIFEST);
-    w.write("package.yax", root);
-    fails(w.cli(&["lock"]), "Cargo.lock");
-    assert!(!w.0.join("hello/Cargo.lock").exists());
-    hello_source(&w, "hello/");
-    w.write(
-        "package.yax",
-        &root.replace("hello/Cargo.toml", "../Cargo.toml"),
-    );
-    fails(w.cli(&["lock"]), "inside the requesting package");
-    w.write(
-        "package.yax",
-        &root.replace("package: \"hello\"", "package: \"unknown\""),
-    );
-    fails(w.cli(&["lock"]), "unknown Cargo package");
-    w.write(
-        "package.yax",
-        &root.replace("inputs.hello.x86_64-linux", "inputs.hello({})"),
-    );
-    fails(w.cli(&["lock"]), "cannot call Attrs<");
-    w.write("package.yax", root);
-    ok(w.cli(&["lock"]));
-    ok(w.cli(&["export", "-o", "release"]));
-    let flags = w.eval(
-        r#"let
+        );
+        w.write("hello/Cargo.toml", HELLO_MANIFEST);
+        w.write("package.yax", root);
+        fails(w.cli(&["lock"]), "Cargo.toml");
+        assert!(!w.0.join("hello/Cargo.lock").exists());
+        hello_source(&w, "hello/");
+        w.write(
+            "package.yax",
+            &root.replace("hello/Cargo.toml", "../Cargo.toml"),
+        );
+        fails(w.cli(&["lock"]), "inside the requesting package");
+        w.write(
+            "package.yax",
+            &root.replace("package: \"hello\"", "package: \"unknown\""),
+        );
+        fails(w.cli(&["lock"]), "unknown Cargo package");
+        w.write(
+            "package.yax",
+            &root.replace("inputs.hello.bySystem.x86_64-linux", "inputs.hello({})"),
+        );
+        fails(w.cli(&["lock"]), "cannot call");
+        w.write("package.yax", root);
+        ok(w.cli(&["lock"]));
+        ok(w.cli(&["export", "-o", "release"]));
+        let flags = w.eval(
+            r#"let
       app = ((import ./release/flake.nix).outputs {self = {};}).packages.x86_64-linux.default;
     in { inherit (app) pname cargoBuildFlags; lock = builtins.readFile app.cargoLock.lockFile; }"#,
-    );
-    assert_eq!(flags["pname"], "hello");
-    assert_eq!(
-        flags["cargoBuildFlags"],
-        json!(["-p", "hello", "--bin", "hello"])
-    );
-    assert_eq!(flags["lock"], HELLO_LOCK);
-}
+        );
+        assert_eq!(flags["pname"], "hello");
+        assert_eq!(
+            flags["cargoBuildFlags"],
+            json!(["-p", "hello", "--bin", "hello"])
+        );
+        assert_eq!(flags["lock"], HELLO_LOCK);
+    }
 
-#[test]
-fn git_without_a_package_supplies_cargo_files_from_the_pinned_revision() {
-    use support::run;
-    let w = Workspace::new();
-    let repo = Workspace::new();
-    cargo_provider(&w);
-    // Like the package resolver tests, use an isolated throwaway repository.
-    let git = |args: &[&str]| ok(run(&repo.0, "git", args));
-    git(&["init", "-q", "-b", "main"]);
-    hello_source(&repo, "rust/");
-    let pin = || {
-        git(&["add", "rust"]);
-        git(&[
-            "-c",
-            "user.name=Yax",
-            "-c",
-            "user.email=test@example.invalid",
-            "commit",
-            "-qm",
-            "fixture",
-        ]);
-        git(&["rev-parse", "HEAD"]).trim().to_owned()
-    };
-    let first = pin();
-    hello_source(&w, "");
-    let root = r#"
+    #[test]
+    fn git_without_a_package_supplies_cargo_files_from_the_pinned_revision() {
+        use support::run;
+        let w = Workspace::new();
+        let repo = Workspace::new();
+        cargo_provider(&w);
+        // Like the package resolver tests, use an isolated throwaway repository.
+        let git = |args: &[&str]| ok(run(&repo.0, "git", args));
+        git(&["init", "-q", "-b", "main"]);
+        hello_source(&repo, "rust/");
+        let pin = || {
+            git(&["add", "rust"]);
+            git(&[
+                "-c",
+                "user.name=Yax",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-qm",
+                "fixture",
+            ]);
+            git(&["rev-parse", "HEAD"]).trim().to_owned()
+        };
+        let first = pin();
+        hello_source(&w, "");
+        let root = r#"
 import type { Cargo } from input::cargo;
 {
   inputs.cargo: Yax { path: "./cargo" },
@@ -739,57 +881,58 @@ import type { Cargo } from input::cargo;
   inputs.app: Cargo { inputs.src.follows: "repo", manifest: "rust/Cargo.toml" },
   outputs: { app, repo, ... } => { build: app, revision: repo.rev, src: repo.outPath },
 }"#
-    .replace("REPO", repo.0.to_str().unwrap());
-    w.write("package.yax", &root);
-    ok(w.cli(&["lock"]));
-    let original = w.read("yax.lock");
-    let lock: Value = serde_json::from_str(&original).unwrap();
-    let sources = lock["scopes"]
-        .as_object()
-        .unwrap()
-        .values()
-        .map(|s| (s["source"].as_str().unwrap(), s["scope"].as_str().unwrap()))
-        .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(
-        sources,
-        std::collections::BTreeSet::from([(".", "Cargo.toml"), ("repo", "rust/Cargo.toml")])
-    );
-    assert_eq!(lock["pins"]["repo"]["rev"], first);
-    let info: Value = serde_json::from_str(&ok(w.cli(&["info", "app/src", "--json"]))).unwrap();
-    assert_eq!(info["kind"], "Git");
-    assert_eq!(info["follows"], "repo");
-    assert_eq!(info["locked"]["rev"], first);
-    let nodes = &lock["nix"]["nodes"];
-    let node = &nodes[nodes["root"]["inputs"]["repo"].as_str().unwrap()];
-    assert_eq!(node["flake"], false);
-    assert_eq!(node["locked"]["rev"], first);
-    assert_eq!(node["locked"]["narHash"], lock["pins"]["repo"]["nar_hash"]);
-    repo.write("rust/Cargo.lock", &format!("{HELLO_LOCK}\n# update\n"));
-    let second = pin();
-    ok(w.cli(&["lock"]));
-    assert_eq!(original, w.read("yax.lock"));
-    ok(w.cli(&["update", "repo"]));
-    let latest: Value = serde_json::from_str(&w.read("yax.lock")).unwrap();
-    assert_eq!(latest["pins"]["repo"]["rev"], second);
-    assert_ne!(latest["scopes"], lock["scopes"]);
-    w.write("package.yax", &root.replace("Git { url:", "Yax { git:"));
-    fails(w.cli(&["lock"]), "package.yax");
-}
+        .replace("REPO", repo.0.to_str().unwrap());
+        w.write("package.yax", &root);
+        ok(w.cli(&["lock"]));
+        let original = w.read("yax.lock");
+        let lock: Value = serde_json::from_str(&original).unwrap();
+        let sources = lock["scopes"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|s| (s["source"].as_str().unwrap(), s["scope"].as_str().unwrap()))
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            sources,
+            std::collections::BTreeSet::from([(".", "Cargo.toml"), ("repo", "rust/Cargo.toml")])
+        );
+        assert_eq!(lock["pins"]["repo"]["rev"], first);
+        let info: Value =
+            serde_json::from_str(&ok(w.cli(&["info", "inputs", "app/src", "--json"]))).unwrap();
+        assert_eq!(info["kind"], "Git");
+        assert_eq!(info["follows"], "repo");
+        assert_eq!(info["locked"]["rev"], first);
+        let nodes = &lock["nix"]["nodes"];
+        let node = &nodes[nodes["root"]["inputs"]["repo"].as_str().unwrap()];
+        assert_eq!(node["flake"], false);
+        assert_eq!(node["locked"]["rev"], first);
+        assert_eq!(node["locked"]["narHash"], lock["pins"]["repo"]["nar_hash"]);
+        repo.write("rust/Cargo.lock", &format!("{HELLO_LOCK}\n# update\n"));
+        let second = pin();
+        ok(w.cli(&["lock"]));
+        assert_eq!(original, w.read("yax.lock"));
+        ok(w.cli(&["update", "repo"]));
+        let latest: Value = serde_json::from_str(&w.read("yax.lock")).unwrap();
+        assert_eq!(latest["pins"]["repo"]["rev"], second);
+        assert_ne!(latest["scopes"], lock["scopes"]);
+        w.write("package.yax", &root.replace("Git { url:", "Yax { git:"));
+        fails(w.cli(&["lock"]), "package.yax");
+    }
 
-#[test]
-fn cargo_virtual_workspace_selects_members_and_discovers_explicit_bins() {
-    let w = Workspace::new();
-    cargo_provider(&w);
-    w.write(
-        "Cargo.toml",
-        "[workspace]\nmembers = [\"one\", \"two\"]\nresolver=\"2\"",
-    );
-    let mut lock = "version = 4\n".to_owned();
-    for name in ["one", "two"] {
+    #[test]
+    fn cargo_virtual_workspace_selects_members_and_discovers_explicit_bins() {
+        let w = Workspace::new();
+        cargo_provider(&w);
         w.write(
-            &format!("{name}/Cargo.toml"),
-            &format!(
-                r#"
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"one\", \"two\"]\nresolver=\"2\"",
+        );
+        let mut lock = "version = 4\n".to_owned();
+        for name in ["one", "two"] {
+            w.write(
+                &format!("{name}/Cargo.toml"),
+                &format!(
+                    r#"
 [package]
 name = "{name}"
 version = "1.0.0"
@@ -802,36 +945,128 @@ name = "server"
 path = "app.rs"
 required-features = ["cli"]
 "#
-            ),
-        );
-        w.write(&format!("{name}/app.rs"), "fn main() {}");
-        w.write(&format!("{name}/src/bin/ignored.rs"), "fn main() {}");
-        lock.push_str(&format!(
-            "\n[[package]]\nname = \"{name}\"\nversion = \"1.0.0\"\n"
-        ));
-    }
-    w.write("Cargo.lock", &lock);
-    let root = r#"import type { Cargo } from input::cargo;
+                ),
+            );
+            w.write(&format!("{name}/app.rs"), "fn main() {}");
+            w.write(&format!("{name}/src/bin/ignored.rs"), "fn main() {}");
+            lock.push_str(&format!(
+                "\n[[package]]\nname = \"{name}\"\nversion = \"1.0.0\"\n"
+            ));
+        }
+        w.write("Cargo.lock", &lock);
+        let root = r#"import type { Cargo } from input::cargo;
 {
   inputs.cargo: Yax { path: "./cargo" },
   inputs.a: Cargo { package: "one" },
   inputs.b: Cargo { package: "two" },
   outputs: inputs => { a: inputs.a, b: inputs.b },
 }"#;
-    w.write("package.yax", &root.replace("package: \"one\"", ""));
-    fails(w.cli(&["lock"]), "choose a workspace package");
-    w.write("package.yax", root);
-    ok(w.cli(&["lock"]));
-    let pinned: Value = serde_json::from_str(&w.read("yax.lock")).unwrap();
-    let scopes = pinned["scopes"].as_object().unwrap();
-    assert_eq!(scopes.len(), 1);
-    let selection = &scopes.values().next().unwrap()["selection"];
-    assert_eq!(selection["bindings"], json!({"a":"one","b":"two"}));
-    for name in ["one", "two"] {
-        assert_eq!(
-            selection["entries"][name]["bins"],
-            json!({"server":["cli"]})
-        );
+        w.write("package.yax", &root.replace("package: \"one\"", ""));
+        fails(w.cli(&["lock"]), "choose a workspace package");
+        w.write("package.yax", root);
+        ok(w.cli(&["lock"]));
+        let pinned: Value = serde_json::from_str(&w.read("yax.lock")).unwrap();
+        let scopes = pinned["scopes"].as_object().unwrap();
+        assert_eq!(scopes.len(), 1);
+        let selection = &scopes.values().next().unwrap()["selection"];
+        assert_eq!(selection["bindings"], json!({"a":"one","b":"two"}));
+        for name in ["one", "two"] {
+            assert_eq!(
+                selection["entries"][name]["bins"],
+                json!({"server":["cli"]})
+            );
+        }
+        assert_eq!(w.read("Cargo.lock"), lock);
     }
-    assert_eq!(w.read("Cargo.lock"), lock);
+
+    #[test]
+    fn missing_lock_is_owned_by_consumer_and_shared_by_members() {
+        let w = Workspace::new();
+        cargo_provider(&w);
+        hello_source(&w, "project/");
+        std::fs::remove_file(w.0.join("project/Cargo.lock")).unwrap();
+        let spec = r#"import type { Cargo } from input::cargo;
+    {
+      inputs.cargo: Yax { path:"./cargo" },
+      inputs.app: Cargo { manifest:"project/Cargo.toml" },
+      inputs.lib: Cargo { manifest:"project/Cargo.toml", package:"greeting" },
+      outputs: inputs => { package: inputs.app.bySystem.x86_64-linux.bin.hello },
+    }"#;
+        w.write("package.yax", spec);
+        fails(w.cli(&["check"]), "yax lock");
+        ok(w.cli(&["lock"]));
+        let saved = w.read("yax.lock");
+        let lock: Value = serde_json::from_str(&saved).unwrap();
+        let scopes = lock["scopes"].as_object().unwrap();
+        assert_eq!(scopes.len(), 1);
+        let scope = scopes.values().next().unwrap();
+        assert!(
+            scope["generated"]["project/Cargo.lock"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("greeting")
+        );
+        assert_eq!(
+            scope["lockFiles"]["lib"]["cargo"],
+            scope["lockFiles"]["app"]["cargo"]
+        );
+        ok(w.cli(&["lock"]));
+        ok(w.cli(&["check"]));
+        assert_eq!(w.read("yax.lock"), saved);
+        assert!(!w.0.join("project/Cargo.lock").exists());
+        let member = "project/greeting/Cargo.toml";
+        let old = w.read(member);
+        w.write(member, &old.replace("0.1.0", "0.1.1"));
+        fails(w.cli(&["check"]), "yax lock");
+        ok(w.cli(&["lock"]));
+        let changed: Value = serde_json::from_str(&w.read("yax.lock")).unwrap();
+        assert!(
+            changed["scopes"]
+                .as_object()
+                .unwrap()
+                .values()
+                .next()
+                .unwrap()["generated"]["project/Cargo.lock"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("0.1.1")
+        );
+        w.write(member, &old);
+        w.write("project/Cargo.lock", HELLO_LOCK);
+        fails(w.cli(&["check"]), "yax lock");
+        ok(w.cli(&["lock"]));
+        assert!(!w.read("yax.lock").contains("\"generated\""));
+    }
+
+    #[test]
+    fn followed_toolchain_precedes_metadata_and_is_checked() {
+        let w = Workspace::new();
+        cargo_provider(&w);
+        hello_source(&w, "");
+        let spec = r#"import type { Cargo, RustToolchain } from input::cargo;
+    {
+      inputs.cargo: Yax { path:"./cargo" },
+      inputs.app: Cargo { inputs.toolchain.follows:"rust" },
+      inputs.rust: RustToolchain {},
+      outputs: inputs => { rust: inputs.app.bySystem.x86_64-linux.toolchain },
+    }"#;
+        w.write("package.yax", spec);
+        ok(w.cli(&["lock"]));
+        let saved = w.read("yax.lock");
+        w.write(
+            "package.yax",
+            &spec.replace(
+                "inputs.toolchain.follows:",
+                r#"toolchainVersion:"0.0.1", inputs.toolchain.follows:"#,
+            ),
+        );
+        fails(w.cli(&["lock"]), "followed toolchain");
+        w.write("package.yax", spec);
+        w.write(
+            "Cargo.toml",
+            &HELLO_MANIFEST.replace("[package]", "[package]\nrust-version = \"9.0\""),
+        );
+        fails(w.cli(&["lock"]), "rust-version");
+        assert_eq!(w.read("yax.lock"), saved);
+    }
 }

@@ -26,6 +26,12 @@ pub(super) struct ScopeLock {
     lock_files: BTreeMap<String, NativeFiles>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     metadata: NativeFiles,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<sources::Source>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    generated: metadata::Generated,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    dependencies: BTreeMap<String, String>,
     selection: Selection,
 }
 
@@ -55,7 +61,7 @@ fn source_id<'a>(graph: &'a Graph, id: &str) -> &'a str {
         .unwrap_or(&graph.requests[id].0)
 }
 
-fn read_native(root: &Path, path: &str) -> Result<String> {
+pub(super) fn read_native(root: &Path, path: &str) -> Result<String> {
     let file = root.join(path);
     if !safe_dir(path)
         || !absolute(&file).starts_with(root)
@@ -90,6 +96,12 @@ impl ScopeLock {
             if let Some(source) = &self.source {
                 data["source"] = json!(source);
             }
+            if let Some(pin) = &self.origin {
+                data["origin"] = json!(pin);
+            }
+            if !self.generated.is_empty() {
+                data["generated"] = json!(self.generated.keys().collect::<Vec<_>>());
+            }
             if let Some(files) = self.lock_files.get(id) {
                 data["lockFiles"] = json!(files);
             }
@@ -109,6 +121,8 @@ impl ScopeLock {
                 &self.fingerprint,
                 &self.scope,
                 &self.source,
+                &self.origin,
+                self.dependencies.get(id),
                 entry,
                 self.selection.entries.get(entry),
                 self.lock_files.get(id),
@@ -126,48 +140,47 @@ impl ScopeLock {
     // A file might have changed during staging or been excluded by the
     // source filter. Check the actual snapshot used by builtins.readFile.
     pub(super) fn verify_snapshot(&self, graph: &Graph) -> Result<()> {
-        if !self.metadata.is_empty() {
-            let id = self.requests.keys().next().ok_or("empty input scope")?;
-            let root = &graph.nodes[source_id(graph, id)].root;
-            for (kind, pin) in &self.metadata {
-                if inspect(root, kind, &pin.path)?.0 != *pin {
-                    return Err(format!(
-                        "{id}: {kind} targets changed while preparing the snapshot"
-                    ));
-                }
-            }
-        }
-        for (id, files) in &self.lock_files {
-            let owner = source_id(graph, id);
-            for file in files.values() {
-                let data = read_native(&graph.nodes[owner].root, &file.path)?;
-                if blake3::hash(data.as_bytes()).to_hex().as_str() != file.blake3 {
-                    return Err(format!(
-                        "{id}: {} changed while preparing the snapshot",
-                        file.path
-                    ));
-                }
-            }
+        let Some(id) = self.requests.keys().next() else {
+            return Err("empty scope".into());
+        };
+        let binding = &graph.custom[id];
+        let root = binding
+            .external
+            .as_deref()
+            .unwrap_or(&graph.nodes[source_id(graph, id)].root);
+        let inputs = NativeInputs::read(
+            graph,
+            &self.requests,
+            &binding.owner,
+            root,
+            &self.generated,
+            false,
+        )?;
+        if inputs.lock_files != self.lock_files
+            || inputs.metadata != self.metadata
+            || inputs.generated != self.generated
+        {
+            return Err(format!("{id}: inputs changed while preparing the snapshot"));
         }
         Ok(())
     }
 }
 
-// Only built-in readers may inspect a workspace. An input cannot choose
-// a program, command line or working directory to execute.
-fn inspect(root: &Path, kind: &str, path: &str) -> Result<(NativeFile, Value)> {
-    let data = match kind {
-        "cargo" => cargo::metadata(root, path)?,
-        _ => return Err(format!("unknown metadata reader {kind:?}")),
-    };
-    let digest = blake3::hash(&serde_json::to_vec(&data).unwrap());
-    Ok((
-        NativeFile {
-            path: path.into(),
-            blake3: digest.to_hex().to_string(),
-        },
-        data,
-    ))
+pub(super) fn helper(root: &Path, name: &str) -> Result<String> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err("invalid provider helper name".into());
+    }
+    read_native(root, &format!("{name}.nix"))
+}
+
+fn digest(v: &impl Serialize) -> String {
+    blake3::hash(&serde_json::to_vec(v).unwrap())
+        .to_hex()
+        .to_string()
 }
 
 struct NativeInputs {
@@ -175,20 +188,77 @@ struct NativeInputs {
     contents: BTreeMap<String, BTreeMap<String, String>>,
     metadata: NativeFiles,
     facts: Values,
+    generated: metadata::Generated,
 }
 
 impl NativeInputs {
-    fn read(graph: &Graph, requests: &Values) -> Result<Self> {
+    fn read(
+        graph: &Graph,
+        requests: &Values,
+        provider: &str,
+        root: &Path,
+        previous: &metadata::Generated,
+        allow_generate: bool,
+    ) -> Result<Self> {
+        let first = requests.keys().next().ok_or("empty input scope")?;
+        let plan = &graph.requests[first].1.metadata;
+        let mut metadata = NativeFiles::new();
+        let mut generated = BTreeMap::new();
+        let mut facts = Values::new();
+        if requests.keys().any(|id| {
+            graph.requests[id].1.metadata != *plan
+                || (!plan.is_empty() && graph.nodes[id].edges != graph.nodes[first].edges)
+        }) {
+            return Err("inconsistent metadata or followed inputs in a shared scope".into());
+        }
+        for (name, path) in plan {
+            if !path.is_empty() {
+                read_native(root, path)?;
+            }
+            let reader = metadata::Reader {
+                graph,
+                owner: provider,
+                id: first,
+                root,
+                spec: &requests[first],
+                generated: previous,
+                allow_generate,
+            };
+            let report = reader
+                .run(name, path)
+                .map_err(|e| format!("{first}: {e}"))?;
+            for (file, text) in report.generated {
+                if !safe_dir(&file)
+                    || root.join(&file).symlink_metadata().is_ok()
+                    || !graph.requests[first]
+                        .1
+                        .lock_files
+                        .values()
+                        .any(|s| s == &file)
+                    || generated.insert(file.clone(), text).is_some()
+                {
+                    return Err(format!("invalid generated file {file:?}"));
+                }
+            }
+            metadata.insert(
+                name.clone(),
+                NativeFile {
+                    path: path.clone(),
+                    blake3: digest(&report.facts),
+                },
+            );
+            facts.insert(name.clone(), report.facts);
+        }
         let mut lock_files = BTreeMap::new();
         let mut contents = BTreeMap::new();
         for id in requests.keys() {
-            let owner = source_id(graph, id);
-            let request = &graph.requests[id].1;
             let mut files = NativeFiles::new();
             let mut texts = BTreeMap::new();
-            for (name, path) in &request.lock_files {
-                let text = read_native(&graph.nodes[owner].root, path)
-                    .map_err(|e| format!("{id}: {e}"))?;
+            for (name, path) in &graph.requests[id].1.lock_files {
+                let text = match generated.get(path) {
+                    Some(file) => file.text.clone(),
+                    None => read_native(root, path).map_err(|e| format!("{id}: {e}"))?,
+                };
                 files.insert(
                     name.clone(),
                     NativeFile {
@@ -203,27 +273,12 @@ impl NativeInputs {
             }
             contents.insert(id.clone(), texts);
         }
-        let first = requests.keys().next().ok_or("empty input scope")?;
-        let mut metadata = NativeFiles::new();
-        let mut facts = Values::new();
-        let plan = &graph.requests[first].1.metadata;
-        if requests
-            .keys()
-            .any(|id| graph.requests[id].1.metadata != *plan)
-        {
-            return Err("inconsistent metadata requests in a shared scope".into());
-        }
-        let root = &graph.nodes[source_id(graph, first)].root;
-        for (kind, path) in plan {
-            let (pin, data) = inspect(root, kind, path).map_err(|e| format!("{first}: {e}"))?;
-            metadata.insert(kind.clone(), pin);
-            facts.insert(kind.clone(), data);
-        }
         Ok(Self {
             lock_files,
             contents,
             metadata,
             facts,
+            generated,
         })
     }
 }
@@ -246,13 +301,18 @@ impl Selection {
 pub(super) struct Binding {
     pub output: Type,
     pub expression: String,
+    pub owner: String,
+    pub helper: (PathBuf, String),
+    pub locked: Value,
+    pub fingerprint: String,
+    external: Option<PathBuf>,
 }
 
 fn slot(method: &str) -> String {
     format!("{INPUT_KIND}::{method}")
 }
 
-fn from_json(value: &impl Serialize) -> String {
+pub(super) fn from_json(value: &impl Serialize) -> String {
     format!(
         "(builtins.fromJSON {})",
         quote(&serde_json::to_string(value).unwrap())
@@ -261,7 +321,7 @@ fn from_json(value: &impl Serialize) -> String {
 
 // Use the compiled Yax code and a data-only boundary. No helper subprocesses
 // or access to ambient user configuration from the evaluator.
-fn evaluate<T: serde::de::DeserializeOwned>(expr: &str) -> Result<T> {
+pub(super) fn evaluate<T: serde::de::DeserializeOwned>(expr: &str) -> Result<T> {
     let mut child = Command::new("nix-instantiate")
         .args(["--eval", "--strict", "--json", "--pure-eval", "-"])
         .stdin(Stdio::piped())
@@ -317,7 +377,16 @@ fn validate(ty: &Type, value: &Value, path: &str) -> Result<()> {
     }
 }
 
+struct Batch {
+    source: Option<String>,
+    scope: String,
+    descriptor: sources::Descriptor,
+    requests: Values,
+}
+
 struct Provider {
+    owner: String,
+    helper: (PathBuf, String),
     name: String,
     code: String,
     exported: String,
@@ -352,9 +421,12 @@ impl Provider {
             .get(&(n.owner.clone(), file.clone()))
             .ok_or_else(|| format!("no compiled provider for {}", n.id))?;
         let dir = export::encoded(&n.owner);
+        let compiled = (file.clone(), helper.clone());
         let file = quote(&format!("/{}", file.display()));
         let ty = quote(&n.name);
         Ok(Self {
+            owner: n.owner.clone(),
+            helper: compiled,
             name: n.id.clone(),
             code: format!("({helper}).{ty}"),
             exported: format!("(yaxOwnedImport (./yax-packages/{dir} + {file})).{ty}"),
@@ -365,8 +437,7 @@ impl Provider {
         })
     }
 
-    fn solve(mut self, graph: &mut Graph, old: &Lock, refresh: Option<&[String]>) -> Result<()> {
-        let fingerprint = blake3::hash(self.code.as_bytes()).to_hex().to_string();
+    fn plan(&mut self, graph: &mut Graph) -> Result<Vec<Batch>> {
         let defaults: Values = evaluate(&format!(
             "{}.{} null null",
             self.code,
@@ -382,23 +453,26 @@ impl Provider {
         }
         #[derive(Deserialize)]
         struct Plan {
+            descriptor: sources::Descriptor,
             scope: String,
             files: BTreeMap<String, String>,
             metadata: BTreeMap<String, String>,
         }
         let grouped: BTreeMap<String, Plan> = evaluate(&format!(
-            "let p = {}; in builtins.mapAttrs (_: spec: {{ scope = p.{} spec null; files = p.{} spec null; metadata = p.{} spec null; }}) {}",
+            "let p = {}; in builtins.mapAttrs (_: spec: {{ scope = p.{} spec null; files = p.{} spec null; metadata = p.{} spec null; descriptor = p.{} spec null; }}) {}",
             self.code,
             quote(&slot("scope")),
             quote(&slot("lockFiles")),
             quote(&slot("metadata")),
+            quote(&slot("source")),
             from_json(&self.requests)
         ))?;
-        let mut scopes = BTreeMap::<(Option<String>, String), Values>::new();
+        let mut scopes = BTreeMap::<(Option<String>, String, sources::Descriptor), Values>::new();
         for (
             id,
             Plan {
                 scope,
+                descriptor,
                 files,
                 metadata,
             },
@@ -406,26 +480,36 @@ impl Provider {
         {
             let mut source_key = None;
             for path in metadata.values() {
-                if !files.values().any(|file| file == path) {
+                if !path.is_empty() && !files.values().any(|file| file == path) {
                     return Err(format!(
                         "{id}: metadata file {path:?} must be declared by lockFiles"
                     ));
                 }
             }
-            if !files.is_empty() {
+            if !files.is_empty()
+                || !metadata.is_empty()
+                || !descriptor.is_empty()
+                || !graph.requests[&id].1.lock_files.is_empty()
+            {
                 // Identically named workspaces in unrelated checkouts must
                 // never share a selection. Aliases of one source can.
                 let source = source_id(graph, &id);
                 if graph.nodes[&id].edges.contains_key("src") && !graph.raw_source(source) {
-                    return Err(format!(
-                        "{id}: inputs.src must follow a Git or CratesIo input"
-                    ));
+                    return Err(format!("{id}: inputs.src must follow a Git input"));
                 }
                 source_key = Some(if source.is_empty() {
                     ".".to_owned()
                 } else {
                     source.to_owned()
                 });
+                if !descriptor.is_empty() {
+                    if graph.nodes[&id].edges.contains_key("src") {
+                        return Err(format!(
+                            "{id}: choose one source, either inputs.src or inline"
+                        ));
+                    }
+                    source_key = Some(format!("inline:{}", digest(&descriptor)));
+                }
                 let request = &mut graph.requests.get_mut(&id).unwrap().1;
                 request.metadata = metadata;
                 for (name, path) in files {
@@ -438,14 +522,19 @@ impl Provider {
                 }
             }
             scopes
-                .entry((source_key, scope))
+                .entry((source_key, scope, descriptor))
                 .or_default()
                 .insert(id.clone(), self.requests[&id].clone());
         }
-        for (group, requests) in scopes {
-            self.solve_scope(graph, old, refresh, &fingerprint, group, requests)?;
-        }
-        Ok(())
+        Ok(scopes
+            .into_iter()
+            .map(|((source, scope, descriptor), requests)| Batch {
+                source,
+                scope,
+                descriptor,
+                requests,
+            })
+            .collect())
     }
 
     fn solve_scope(
@@ -453,10 +542,40 @@ impl Provider {
         graph: &mut Graph,
         old: &Lock,
         refresh: Option<&[String]>,
-        fingerprint: &str,
-        (source, scope): (Option<String>, String),
-        requests: Values,
+        Batch {
+            source,
+            scope,
+            descriptor,
+            requests,
+        }: Batch,
     ) -> Result<()> {
+        let first = requests.keys().next().ok_or("empty scope")?;
+        let mut deps = BTreeMap::new();
+        let mut dependencies = BTreeMap::new();
+        for id in requests.keys() {
+            let mut values = Values::new();
+            let mut pins = BTreeMap::new();
+            for (name, target) in &graph.nodes[id].edges {
+                if let Some(binding) = graph.custom.get(target) {
+                    values.insert(name.clone(), binding.locked.clone());
+                    pins.insert(name.clone(), binding.fingerprint.clone());
+                } else if let Some(pin) = graph.lock.pins.get(target) {
+                    pins.insert(name.clone(), digest(pin));
+                } else if let Some(node) = graph.lock.nix_input(target) {
+                    pins.insert(name.clone(), digest(&node["locked"]));
+                }
+            }
+            if !graph.requests[id].1.metadata.is_empty()
+                && let Some(pkgs) = metadata::packages(graph, id)
+            {
+                pins.insert("nixpkgs".into(), digest(pkgs));
+            }
+            if !pins.is_empty() {
+                dependencies.insert(id.clone(), digest(&pins));
+            }
+            deps.insert(id.clone(), values);
+        }
+        let fingerprint = digest(&self.code);
         let mut key = format!("{}/{}", self.name, encoded_name(&scope));
         if let Some(id) = &source {
             key.push('/');
@@ -479,12 +598,53 @@ impl Provider {
                 })
             })
             .collect();
+        if refresh.is_none() && previous.is_none() {
+            return Err(format!(
+                "{first}: missing or stale input lock. Run yax lock"
+            ));
+        }
+        let mut external = None;
+        let mut origin = None;
+        if !descriptor.is_empty() {
+            let old_pin = old
+                .scopes
+                .get(&key)
+                .filter(|_| updates.is_empty())
+                .and_then(|p| p.origin.as_ref());
+            let (pin, path) = sources::resolve(
+                &graph.nodes[&self.owner].root,
+                &descriptor,
+                &requests[first],
+                old_pin,
+                refresh.is_none(),
+            )?;
+            origin = Some(pin);
+            external = Some(path);
+        }
+        let root = external
+            .as_deref()
+            .unwrap_or(&graph.nodes[source_id(graph, first)].root);
+        let old_files = old
+            .scopes
+            .get(&key)
+            .filter(|p| updates.is_empty() && p.origin == origin);
+        let empty = BTreeMap::new();
+        let generated = old_files.map_or(&empty, |p| &p.generated);
         let NativeInputs {
             lock_files,
             contents,
             facts,
             metadata,
-        } = NativeInputs::read(graph, &requests).map_err(|e| {
+            generated,
+        } = NativeInputs::read(
+            graph,
+            &requests,
+            &self.owner,
+            root,
+            generated,
+            refresh.is_some(),
+        )
+        .map_err(|e| {
             if refresh.is_none() {
                 format!("{e}. Check the input source and run yax lock")
             } else {
@@ -495,6 +655,9 @@ impl Provider {
             p.requests == requests
                 && p.lock_files == lock_files
                 && p.metadata == metadata
+                && p.origin == origin
+                && p.dependencies == dependencies
+                && p.generated == generated
                 && updates.is_empty()
         }) {
             pin.selection.clone()
@@ -511,7 +674,7 @@ impl Provider {
             for (name, value) in &entries {
                 validate(&self.locked, value, &format!("previous.{name}"))?;
             }
-            let ctx = json!({"requests": requests, "previous": entries, "updates": updates, "lockFiles": contents, "metadata": facts});
+            let ctx = json!({"deps":deps,"requests": requests, "previous": entries, "updates": updates, "lockFiles": contents, "metadata": facts});
             evaluate(&format!(
                 "{}.{} null {}",
                 self.code,
@@ -523,10 +686,22 @@ impl Provider {
         for (id, entry) in &selection.bindings {
             let value = &selection.entries[entry];
             validate(&self.locked, value, &format!("{id}.locked"))?;
-            let expression = self.materialize(graph, id, value);
+            let expression = self.materialize(graph, id, value, origin.as_ref(), &generated);
             graph.custom.insert(
                 id.clone(),
                 Binding {
+                    owner: self.owner.clone(),
+                    external: external.clone(),
+                    locked: value.clone(),
+                    helper: self.helper.clone(),
+                    fingerprint: digest(&(
+                        &fingerprint,
+                        &origin,
+                        &dependencies,
+                        &metadata,
+                        &lock_files,
+                        value,
+                    )),
                     output: self.output.clone(),
                     expression,
                 },
@@ -541,6 +716,9 @@ impl Provider {
                 source,
                 requests,
                 lock_files,
+                origin,
+                dependencies,
+                generated,
                 metadata,
                 selection,
             },
@@ -548,15 +726,28 @@ impl Provider {
         Ok(())
     }
 
-    fn materialize(&self, graph: &Graph, id: &str, value: &Value) -> String {
+    fn materialize(
+        &self,
+        graph: &Graph,
+        id: &str,
+        value: &Value,
+        origin: Option<&sources::Source>,
+        generated: &metadata::Generated,
+    ) -> String {
         let (owner, request) = &graph.requests[id];
-        let source = if graph.raw_source(source_id(graph, id)) {
+        let source = if let Some(pin) = origin {
+            pin.expression()
+        } else if graph.raw_source(source_id(graph, id)) {
             "deps.src.outPath".to_owned()
         } else {
             format!("./yax-packages/{}", export::encoded(owner))
         };
         let mut files = String::new();
         for (name, path) in &request.lock_files {
+            if let Some(text) = generated.get(path) {
+                files.push_str(&format!("{} = {}; ", quote(name), quote(&text.text)));
+                continue;
+            }
             files.push_str(&format!(
                 "{} = builtins.readFile (source + {}); ",
                 quote(name),
@@ -662,9 +853,37 @@ pub(super) fn prepare(
             .requests
             .insert(id.clone(), req.spec.clone());
     }
-    for (name, provider) in providers {
-        provider
-            .solve(graph, old, refresh)
+    // Schedule batches, not provider types. Two scopes of the same kind
+    // may depend on each other through another kind without forming a cycle.
+    let mut pending = Vec::new();
+    for (name, provider) in &mut providers {
+        for batch in provider
+            .plan(graph)
+            .map_err(|e| format!("input kind {name}: {e}"))?
+        {
+            pending.push((name.clone(), batch));
+        }
+    }
+    while !pending.is_empty() {
+        let Some(i) = pending.iter().position(|(_, b)| {
+            b.requests.keys().all(|id| {
+                graph.nodes[id].edges.values().all(|target| {
+                    !graph.requests.contains_key(target) || graph.custom.contains_key(target)
+                })
+            })
+        }) else {
+            let names = pending
+                .iter()
+                .flat_map(|(_, b)| b.requests.keys().cloned())
+                .collect::<Vec<_>>();
+            return Err(format!(
+                "cyclic dependency between resolution scopes: {}",
+                names.join(", ")
+            ));
+        };
+        let (name, batch) = pending.remove(i);
+        providers[&name]
+            .solve_scope(graph, old, refresh, batch)
             .map_err(|e| format!("input kind {name}: {e}"))?;
     }
     if refresh.is_none() && old.scopes != graph.lock.scopes {

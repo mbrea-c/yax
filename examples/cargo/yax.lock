@@ -12,7 +12,7 @@
   "locals": {
     "cargo": {
       "path": "./../../providers/cargo",
-      "nar_hash": "sha256-w/nswOkZqgSapVvNPL6z1d6j5phEkIY35JkgjKA9I7o="
+      "nar_hash": "sha256-Y6ieJiTv/HHpgQQgffGkXU577HcSZZmojAhNVR8CHc8="
     }
   },
   "nix": {
@@ -45,13 +45,20 @@
   "scopes": {
     "cargo:pkg::Cargo/68656c6c6f2f436172676f2e746f6d6c/2e": {
       "provider": "cargo:pkg::Cargo",
-      "fingerprint": "20ad6b2159564ceb006e270af3b51538931c12197579203545f52e517ab23198",
+      "fingerprint": "5e11a2de4da1f342d9902d1401600e99be1b0de5478176f77ddf26583e110628",
       "scope": "hello/Cargo.toml",
       "source": ".",
       "requests": {
         "hello": {
+          "branch": "",
+          "crate": "",
+          "git": "",
           "manifest": "hello/Cargo.toml",
-          "package": ""
+          "package": "",
+          "registry": "",
+          "rev": "",
+          "toolchainVersion": "",
+          "version": ""
         }
       },
       "lockFiles": {
@@ -69,8 +76,11 @@
       "metadata": {
         "cargo": {
           "path": "hello/Cargo.toml",
-          "blake3": "aa1d413b4a98f907b6302e3e9f30a76d5b247674dfc5c942a87e769b7818203a"
+          "blake3": "099a3f92d2b4fbb32c747c3b9a94d450c9072bbbbd8dd5e8b5946feb61e2f2e7"
         }
+      },
+      "dependencies": {
+        "hello": "cd302fea7675bedf32ec1a7c763e534c64070739e5dfd89eb0840f06f81e8949"
       },
       "selection": {
         "entries": {
@@ -81,6 +91,14 @@
             },
             "manifest": "hello/Cargo.toml",
             "package": "hello",
+            "toolchain": {
+              "channel": "",
+              "components": [],
+              "profile": "minimal",
+              "source": {},
+              "targets": [],
+              "version": "1.99.1"
+            },
             "version": "0.1.0"
           }
         },

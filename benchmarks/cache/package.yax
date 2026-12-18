@@ -1,0 +1,17 @@
+import type { Cargo } from input::cargo;
+
+{
+  inputs.cargo: Yax { path: "../../providers/cargo" },
+  inputs.nixpkgs: Flake {
+    url: "github:NixOS/nixpkgs/78cc855faf4382e44b781c23bf9f456b924ef0e2",
+  },
+  inputs.app: Cargo {},
+  outputs: inputs => let
+    cached = inputs.app:withCrateCache():withOverrides(_ => {
+      env.YAX_CRATE_CACHE_LOG: "1",
+    });
+  in {
+    packages.x86_64-linux.default: cached.bySystem.x86_64-linux.bin.cache-test,
+    packages.x86_64-linux.plain: inputs.app.bySystem.x86_64-linux.bin.cache-test,
+  },
+}

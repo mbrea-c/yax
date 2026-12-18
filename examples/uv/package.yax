@@ -1,0 +1,11 @@
+import type { Uv } from input::uv;
+
+{
+  inputs.uv: Yax { path: "../../providers/uv" },
+  inputs.nixpkgs: Flake { url: "github:NixOS/nixpkgs/78cc855faf4382e44b781c23bf9f456b924ef0e2" },
+  inputs.hello: Uv { python: "3.13" },
+  outputs: inputs => {
+    packages.x86_64-linux.default: inputs.hello.bySystem.x86_64-linux.bin.hello,
+    packages.x86_64-linux.env: inputs.hello.bySystem.x86_64-linux.env,
+  },
+}

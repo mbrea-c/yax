@@ -3,6 +3,7 @@ pub interface ResolveContext<S, L> {
   requests: Attrs<S>,
   lockFiles: Attrs<Attrs<str>>,
   metadata: Attrs<any>,
+  deps: Attrs<Attrs<any>>,
   previous: Attrs<L>,
   updates: List<str>,
 }
@@ -31,6 +32,7 @@ pub interface InputKind {
   type Output,
   defaults(): Attrs<any> = {},
   scope(self): str = "default",
+  source(self): Attrs<str> = {},
   lockFiles(self): Attrs<str> = {},
   metadata(self): Attrs<str> = {},
   resolve(ctx: dyn ResolveContext<Self, Locked>): dyn Resolution<Locked>,
